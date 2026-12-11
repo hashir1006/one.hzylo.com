@@ -142,7 +142,7 @@ export function VirtualTourPage() {
 }
 
 export function AttendancePage({ mode }: { mode: "my" | "admin" | "live" }) {
-  const { user } = useAuth();
+  const { user, can } = useAuth();
   const [stats, setStats] = useState<any>(null);
   const [leaves, setLeaves] = useState<any[]>([]);
   const [summary, setSummary] = useState<any>(null);
@@ -171,7 +171,14 @@ export function AttendancePage({ mode }: { mode: "my" | "admin" | "live" }) {
     await load();
   };
 
+  if (mode === "admin" && !can("attendance.all")) {
+    return <div className="card-surface p-6 text-sm text-gray-500">You do not have permission to view Admin Attendance Report.</div>;
+  }
+
   if (mode === "live") {
+    if (!can("attendance.all")) {
+      return <div className="card-surface p-6 text-sm text-gray-500">You do not have permission to view Live Attendance Tracker.</div>;
+    }
     return (
       <PlanGate requiredPlan="Enterprise" featureTitle="Unlock Advanced Attendance Tracking" subtitle="Real-time GPS field check-ins, geo-fenced site visits, and live employee locations." bullets={["Live Map Pins", "Field Visit Tracking", "Geo-Fence Alerts", "Site Checkout Approvals"]}>
         <div className="space-y-4">
@@ -457,95 +464,8 @@ export function SettingsPage() {
   );
 }
 
-export function UsersPage() {
-  const [license, setLicense] = useState<any>({});
-  const [users, setUsers] = useState<any[]>([]);
-  const [roles, setRoles] = useState<any[]>([]);
-  const [groups, setGroups] = useState<any[]>([]);
-  const [tab, setTab] = useState<"Active" | "Managers" | "Roles" | "Groups" | "Deactivated">("Active");
-  const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ name: "", email: "", phone: "", role_name: "Sales" });
-
-  const load = async () => {
-    const [lic, us, rl, gr] = await Promise.all([
-      api("/crmapi/accountLicense"),
-      api<any[]>("/crmapi/getAllUsers"),
-      api<any[]>("/crmapi/getAllRoles"),
-      api<any[]>("/crmapi/groups")
-    ]);
-    setLicense(lic);
-    setUsers(us);
-    setRoles(rl);
-    setGroups(gr);
-  };
-  useEffect(() => {
-    load();
-  }, []);
-
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-xl font-bold">Users</h1>
-        <div className="flex gap-2">
-          <button onClick={async () => { await api("/crmapi/users/buy-licenses?count=5", { method: "POST" }); load(); }} className="btn-outline-primary px-3 py-1.5 text-xs">Buy Users (+5)</button>
-          <button onClick={() => setOpen(true)} className="btn-primary px-4 py-1.5 text-xs">Add New User</button>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-3 gap-3">
-        <div className="card-surface p-4"><div className="text-xs text-gray-500">Purchased Licenses</div><div className="text-xl font-bold">{license.purchasedLicenses || 12}</div></div>
-        <div className="card-surface p-4"><div className="text-xs text-gray-500">Active</div><div className="text-xl font-bold text-green-600">{license.activeUsers || 0}</div></div>
-        <div className="card-surface p-4"><div className="text-xs text-gray-500">Unused</div><div className="text-xl font-bold">{String(license.unusedLicenses || 0).padStart(2, "0")}</div></div>
-      </div>
-
-      <div className="flex gap-2">
-        {(["Active", "Managers", "Roles", "Groups", "Deactivated"] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold ${tab === t ? "bg-[#fc5e6a] text-white" : "bg-white border"}`}>{t}</button>
-        ))}
-      </div>
-
-      <div className="card-surface overflow-x-auto p-4 text-xs">
-        {tab === "Roles" ? (
-          <table className="w-full text-left"><thead className="border-b bg-[#f8f8fa]"><tr><th className="p-2">Role</th><th className="p-2">Description</th></tr></thead><tbody>{roles.map((r) => <tr key={r.id} className="border-b"><td className="p-2 font-bold">{r.name}</td><td className="p-2">{r.description}</td></tr>)}</tbody></table>
-        ) : tab === "Groups" ? (
-          <table className="w-full text-left"><thead className="border-b bg-[#f8f8fa]"><tr><th className="p-2">Group</th><th className="p-2">Members</th></tr></thead><tbody>{groups.map((g) => <tr key={g.id} className="border-b"><td className="p-2 font-bold">{g.name}</td><td className="p-2">{g.memberIds.length} members</td></tr>)}</tbody></table>
-        ) : (
-          <table className="w-full text-left">
-            <thead className="border-b bg-[#f8f8fa]"><tr><th className="p-2">User Name</th><th className="p-2">DOB</th><th className="p-2">Mobile No.</th><th className="p-2">Role</th><th className="p-2">Manager</th><th className="p-2">Actions</th></tr></thead>
-            <tbody>
-              {users
-                .filter((u) => (tab === "Deactivated" ? !u.isActive : u.isActive))
-                .map((u) => (
-                  <tr key={u.id} className="border-b">
-                    <td className="p-2 font-semibold">{u.name}</td>
-                    <td className="p-2">{u.dob || "—"}</td>
-                    <td className="p-2">{u.phone}</td>
-                    <td className="p-2"><StatusBadge label={u.roleName} color="#E6CFF2" /></td>
-                    <td className="p-2">{u.managerName}</td>
-                    <td className="p-2"><button onClick={async () => { await api(`/crmapi/users/${u.id}/toggle`, { method: "PATCH" }); load(); }} className="text-[#007aff] font-semibold">{u.isActive ? "Deactivate" : "Activate"}</button></td>
-                  </tr>
-                ))}
-            </tbody>
-          </table>
-        )}
-      </div>
-
-      <Modal open={open} title="Add New User" onClose={() => setOpen(false)}>
-        <form onSubmit={async (e) => { e.preventDefault(); await api("/crmapi/users", { method: "POST", body: JSON.stringify(form) }); setOpen(false); load(); }} className="space-y-3 text-xs">
-          <input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Full Name" className="w-full rounded border px-3 py-2" />
-          <input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} placeholder="Email" className="w-full rounded border px-3 py-2" />
-          <input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} placeholder="Mobile No." className="w-full rounded border px-3 py-2" />
-          <select value={form.role_name} onChange={(e) => setForm({ ...form, role_name: e.target.value })} className="w-full rounded border px-3 py-2">
-            {roles.map((r) => <option key={r.id} value={r.name}>{r.name}</option>)}
-          </select>
-          <button type="submit" className="btn-primary w-full py-2">Create User</button>
-        </form>
-      </Modal>
-    </div>
-  );
-}
-
 export function ReportsPage() {
+  const { can } = useAuth();
   const [preview, setPreview] = useState<{ title: string; headers: string[]; rows: any[][] } | null>(null);
   const cards = [
     { key: "payment", title: "Payment Report", desc: "Project receivables, disbursements, and TDS breakdown." },
@@ -558,18 +478,22 @@ export function ReportsPage() {
   return (
     <div className="space-y-4">
       <h1 className="text-xl font-bold">Reports</h1>
-      <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3">
-        {cards.map((c) => (
-          <div key={c.key} className="card-surface p-5 text-xs space-y-3">
-            <div className="font-bold text-sm">{c.title}</div>
-            <p className="text-gray-500">{c.desc}</p>
-            <div className="flex gap-2">
-              <button onClick={async () => { const d = await api<any>(`/crmapi/reports/${c.key}`); setPreview({ title: c.title, ...d }); }} className="rounded-lg border px-3 py-1.5 font-semibold">Preview</button>
-              <button onClick={() => downloadFile(`/crmapi/reports/${c.key}?format=xlsx`, `hzylo-${c.key}-report.xlsx`)} className="btn-primary px-3 py-1.5">Download Excel</button>
+      {!can("reports.*") ? (
+        <div className="card-surface p-6 text-sm text-gray-500">You do not have permission to view Reports.</div>
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3">
+          {cards.map((c) => (
+            <div key={c.key} className="card-surface p-5 text-xs space-y-3">
+              <div className="font-bold text-sm">{c.title}</div>
+              <p className="text-gray-500">{c.desc}</p>
+              <div className="flex gap-2">
+                <button onClick={async () => { const d = await api<any>(`/crmapi/reports/${c.key}`); setPreview({ title: c.title, ...d }); }} className="rounded-lg border px-3 py-1.5 font-semibold">Preview</button>
+                <button onClick={() => downloadFile(`/crmapi/reports/${c.key}?format=xlsx`, `hzylo-${c.key}-report.xlsx`)} className="btn-primary px-3 py-1.5">Download Excel</button>
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
       {preview && (
         <div className="card-surface overflow-x-auto p-4 text-xs">
           <div className="mb-2 flex justify-between font-bold text-sm"><span>{preview.title}</span><button onClick={() => setPreview(null)} className="text-gray-400">Close</button></div>
@@ -584,6 +508,7 @@ export function ReportsPage() {
 }
 
 export function DrivePage() {
+  const { can } = useAuth();
   const [scope, setScope] = useState<"My Company" | "Global Data">("My Company");
   const [items, setItems] = useState<any[]>([]);
   const [file, setFile] = useState<File | null>(null);
@@ -654,7 +579,9 @@ export function DrivePage() {
                 <td className="p-2">{f.tags.join(", ")}</td>
                 <td className="p-2 flex gap-2">
                   {f.fileUrl && <a href={f.fileUrl} target="_blank" className="text-[#007aff] font-semibold">Open</a>}
-                  <button onClick={async () => { await api(`/coreapi/resources/${f.id}`, { method: "DELETE" }); load(); }} className="text-red-600">Delete</button>
+                  {can("drive.delete") && (
+                    <button onClick={async () => { await api(`/coreapi/resources/${f.id}`, { method: "DELETE" }); load(); }} className="text-red-600">Delete</button>
+                  )}
                 </td>
               </tr>
             ))}

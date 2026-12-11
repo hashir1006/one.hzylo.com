@@ -1,13 +1,68 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { Modal } from "./ui";
 
+interface FollowUpReminderItem {
+  id: number;
+  leadId?: number | null;
+  leadName?: string;
+  leadPhone?: string;
+  type: string;
+  title: string;
+  meetLink?: string;
+  scheduledDate: string;
+  scheduledTime: string;
+  reminderMinutes?: number;
+  status?: string;
+}
+
+function parseFollowUpLocalDate(dateStr?: string, timeStr?: string): Date | null {
+  if (!dateStr || !timeStr) return null;
+  const dm = dateStr.trim().slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const tm = timeStr.trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?$/i);
+  if (!dm || !tm) return null;
+  const year = Number(dm[1]);
+  const month = Number(dm[2]);
+  const day = Number(dm[3]);
+  let hours = Number(tm[1]);
+  const minutes = Number(tm[2]);
+  const meridiem = tm[3]?.toUpperCase();
+  if (meridiem === "PM" && hours < 12) hours += 12;
+  if (meridiem === "AM" && hours === 12) hours = 0;
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+  const d = new Date(year, month - 1, day, hours, minutes, 0, 0);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function fupAckKey(f: Pick<FollowUpReminderItem, "id" | "scheduledDate" | "scheduledTime">) {
+  return `hzylo_fup_ack_${f.id}_${f.scheduledDate}_${f.scheduledTime}`;
+}
+
+function isFupAcked(key: string, nowMs: number): boolean {
+  try {
+    const val = sessionStorage.getItem(key);
+    if (!val) return false;
+    if (val === "dismissed") return true;
+    const expiry = Number(val);
+    return Number.isFinite(expiry) && expiry > nowMs;
+  } catch {
+    return false;
+  }
+}
+
+function formatCountdown(minutesUntil: number): string {
+  if (minutesUntil > 0) return `In ${minutesUntil} min`;
+  if (minutesUntil === 0) return "Due now";
+  return `${Math.abs(minutesUntil)}m overdue`;
+}
+
 interface NavChild {
   label: string;
   to: string;
   badge?: number;
+  perm?: string | string[];
 }
 interface NavItem {
   key: string;
@@ -18,10 +73,11 @@ interface NavItem {
   group?: string;
   badge?: number;
   action?: "logout";
+  perm?: string | string[];
 }
 
 export function Layout() {
-  const { user, unreads, logout, refreshUnreads } = useAuth();
+  const { user, unreads, can, logout, refreshUnreads } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -64,6 +120,102 @@ export function Layout() {
 
   const [feedbackText, setFeedbackText] = useState("");
 
+  // Live Follow-Up Screen Reminder Popup state
+  const [pendingFollowUps, setPendingFollowUps] = useState<FollowUpReminderItem[]>([]);
+  const [reminderNowMs, setReminderNowMs] = useState(() => Date.now());
+  const [reminderAckTick, setReminderAckTick] = useState(0);
+  const [reminderIdx, setReminderIdx] = useState(0);
+  const [reminderBusyId, setReminderBusyId] = useState<number | null>(null);
+  const [reminderError, setReminderError] = useState("");
+
+  const fetchPendingFollowUps = useCallback(async () => {
+    if (!user?.id) return;
+    try {
+      const list = await api<FollowUpReminderItem[]>(
+        `/coreapi/follow-ups?assignee=${user.id}&status=Pending`
+      );
+      setPendingFollowUps(Array.isArray(list) ? list : []);
+      setReminderNowMs(Date.now());
+    } catch {
+      // Keep existing list on transient poll failure
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setPendingFollowUps([]);
+      return;
+    }
+    fetchPendingFollowUps();
+    const timer = window.setInterval(fetchPendingFollowUps, 20000);
+    const onChanged = () => {
+      fetchPendingFollowUps();
+    };
+    window.addEventListener("hzylo:followups-changed", onChanged);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("hzylo:followups-changed", onChanged);
+    };
+  }, [user?.id, fetchPendingFollowUps]);
+
+  const activeReminders = useMemo(() => {
+    const due: Array<{ item: FollowUpReminderItem; minutesUntil: number; isMeeting: boolean }> = [];
+    for (const f of pendingFollowUps) {
+      if (f.status && f.status !== "Pending") continue;
+      if (f.reminderMinutes === 0) continue;
+      const target = parseFollowUpLocalDate(f.scheduledDate, f.scheduledTime);
+      if (!target) continue;
+      const minutesUntil = Math.round((target.getTime() - reminderNowMs) / 60000);
+      const isMeeting = f.type === "Meeting";
+      const windowMins =
+        f.reminderMinutes == null || f.reminderMinutes < 0
+          ? isMeeting
+            ? 60
+            : 10
+          : f.reminderMinutes;
+      if (minutesUntil <= windowMins && minutesUntil >= -15 && !isFupAcked(fupAckKey(f), reminderNowMs)) {
+        due.push({ item: f, minutesUntil, isMeeting });
+      }
+    }
+    due.sort((a, b) => a.minutesUntil - b.minutesUntil);
+    return due;
+  }, [pendingFollowUps, reminderNowMs, reminderAckTick]);
+
+  const ackReminder = (f: FollowUpReminderItem, mode: "dismiss" | "snooze") => {
+    try {
+      sessionStorage.setItem(
+        fupAckKey(f),
+        mode === "snooze" ? String(Date.now() + 5 * 60000) : "dismissed"
+      );
+    } catch {
+      // Ignore storage failures
+    }
+    setReminderError("");
+    setReminderNowMs(Date.now());
+    setReminderAckTick((t) => t + 1);
+  };
+
+  const completeReminder = async (f: FollowUpReminderItem) => {
+    setReminderBusyId(f.id);
+    setReminderError("");
+    try {
+      await api(`/coreapi/follow-ups/${f.id}/complete`, {
+        method: "POST",
+        body: JSON.stringify({
+          summary_note: "Completed from reminder popup",
+          add_to_lead_remark: true
+        })
+      });
+      setPendingFollowUps((prev) => prev.filter((x) => x.id !== f.id));
+      await fetchPendingFollowUps();
+      window.dispatchEvent(new CustomEvent("hzylo:followups-changed"));
+    } catch (err: any) {
+      setReminderError(err?.message || "Failed to mark follow-up done");
+    } finally {
+      setReminderBusyId(null);
+    }
+  };
+
   const navItems: NavItem[] = [
     { key: "dashboard", label: "Dashboard", icon: "dashboard", to: "/dashboard" },
     { key: "organization", label: "Organizations", icon: "apartment", to: "/organization" },
@@ -72,10 +224,10 @@ export function Layout() {
       label: "Sales",
       icon: "trending_up",
       children: [
-        { label: "Leads", to: "/leadListing" },
-        { label: "Lead Insights", to: "/leadInsights" },
-        { label: "Follow-Ups", to: "/followups/list" },
-        { label: "My Workspace", to: "/my-sales" }
+        { label: "Leads", to: "/leadListing", perm: "sales.leads.*" },
+        { label: "Lead Insights", to: "/leadInsights", perm: ["sales.insights.view", "sales.leads.all"] },
+        { label: "Follow-Ups", to: "/followups/list", perm: ["sales.followups.view", "sales.leads.*"] },
+        { label: "My Workspace", to: "/my-sales", perm: ["sales.leads.*", "sales.followups.view", "sales.insights.view"] }
       ]
     },
     {
@@ -83,9 +235,9 @@ export function Layout() {
       label: "Execution",
       icon: "engineering",
       children: [
-        { label: "Projects", to: "/projects" },
-        { label: "Project Insights", to: "/project-insights" },
-        { label: "MB Sheets", to: "/measurement-sheet" }
+        { label: "Projects", to: "/projects", perm: "execution.projects.*" },
+        { label: "Project Insights", to: "/project-insights", perm: "execution.projects.all" },
+        { label: "MB Sheets", to: "/measurement-sheet", perm: ["execution.mb_sheets", "execution.projects.*"] }
       ]
     },
     {
@@ -94,26 +246,28 @@ export function Layout() {
       icon: "task_alt",
       children: [
         { label: "My Task", to: "/tasks/my-works/board" },
-        { label: "All Task", to: "/tasks/all-works/dashboard" },
-        { label: "My Reviews", to: "/tasks/approvals/list" }
+        { label: "All Task", to: "/tasks/all-works/dashboard", perm: ["tasks.all", "tasks.*"] },
+        { label: "My Reviews", to: "/tasks/approvals/list", perm: ["tasks.reviews", "tasks.*"] }
       ]
     },
-    { key: "quotations", label: "Quotations", icon: "request_quote", to: "/quotations" },
+    { key: "quotations", label: "Quotations", icon: "request_quote", to: "/quotations", perm: "quotations.*" },
     {
       key: "communication",
       label: "Communication",
       icon: "forum",
       badge: unreads.totalUnreadMessages,
+      perm: "communication.*",
       children: [
         { label: "HzyloChat", to: "/communication", badge: unreads.hzyloChat },
         { label: "WhatsApp", to: "/whatsapp-chat", badge: unreads.whatsappMessages }
       ]
     },
-    { key: "invoice", label: "Invoice", icon: "receipt_long", to: "/invoiceManager", group: "ACCOUNTING" },
+    { key: "invoice", label: "Invoice", icon: "receipt_long", to: "/invoiceManager", group: "ACCOUNTING", perm: "invoice.*" },
     {
       key: "finance",
       label: "Finance",
       icon: "account_balance_wallet",
+      perm: "finance.*",
       children: [
         { label: "Petty Expenses", to: "/petty-finance" },
         { label: "Approvals", to: "/finance-approvals" },
@@ -128,6 +282,7 @@ export function Layout() {
       label: "Procurement",
       icon: "shopping_cart",
       group: "OPERATIONS",
+      perm: "procurement.*",
       children: [
         { label: "Requests", to: "/material-request" },
         { label: "RFQ", to: "/request-for-quotation" },
@@ -135,11 +290,12 @@ export function Layout() {
         { label: "Acceptance", to: "/deliveries" }
       ]
     },
-    { key: "inventory", label: "Inventory", icon: "inventory_2", to: "/inventory-management" },
+    { key: "inventory", label: "Inventory", icon: "inventory_2", to: "/inventory-management", perm: "inventory.*" },
     {
       key: "ordermanagement",
       label: "Order Management",
       icon: "local_shipping",
+      perm: "order_management.*",
       children: [
         { label: "Response To Quotation", to: "/response-to-quotation" },
         { label: "My Orders", to: "/sales-orders" }
@@ -149,15 +305,16 @@ export function Layout() {
       key: "vendors",
       label: "Vendors",
       icon: "store",
+      perm: "vendors.*",
       children: [
         { label: "My Vendors", to: "/vendorListing" },
         { label: "Find Suppliers", to: "/business-profiles" },
         { label: "My Supplier Profile", to: "/business-profile/setup" }
       ]
     },
-    { key: "customer_req", label: "Customer Requests", icon: "support_agent", to: "/customer-request" },
+    { key: "customer_req", label: "Customer Requests", icon: "support_agent", to: "/customer-request", perm: "customer_requests.*" },
     { key: "inspirations", label: "Inspirations", icon: "palette", to: "/inspirations/list", group: "DESIGNERS" },
-    { key: "vtour", label: "Virtual Tour", icon: "360", to: "/virtual-tour" },
+    { key: "vtour", label: "Virtual Tour", icon: "360", to: "/virtual-tour", perm: "virtual_tour.*" },
     {
       key: "attendance",
       label: "Attendance",
@@ -165,14 +322,14 @@ export function Layout() {
       group: "HR",
       children: [
         { label: "My Dashboard", to: "/attendance/dashboard" },
-        { label: "Admin Report", to: "/attendance/report" },
-        { label: "Live Tracker", to: "/attendance/live-dashboard" }
+        { label: "Admin Report", to: "/attendance/report", perm: "attendance.all" },
+        { label: "Live Tracker", to: "/attendance/live-dashboard", perm: "attendance.all" }
       ]
     },
-    { key: "settings", label: "Settings", icon: "settings", to: "/componentConfig", group: "ADMIN" },
-    { key: "users", label: "Users", icon: "group", to: "/userActivation" },
-    { key: "reports", label: "Reports", icon: "assessment", to: "/reports" },
-    { key: "drive", label: "Drive", icon: "folder_shared", to: "/drive", group: "OTHERS" },
+    { key: "settings", label: "Settings", icon: "settings", to: "/componentConfig", group: "ADMIN", perm: "settings.*" },
+    { key: "users", label: "Users", icon: "group", to: "/userActivation", perm: ["users.add_edit", "users.role_management"] },
+    { key: "reports", label: "Reports", icon: "assessment", to: "/reports", perm: "reports.*" },
+    { key: "drive", label: "Drive", icon: "folder_shared", to: "/drive", group: "OTHERS", perm: "drive.view" },
     { key: "profile", label: "Profile", icon: "account_circle", to: "/myProfile" },
     { key: "support", label: "Support & Training", icon: "help_outline", to: "/support" },
     { key: "logout", label: "Logout", icon: "logout", action: "logout" }
@@ -180,7 +337,13 @@ export function Layout() {
 
   useEffect(() => {
     navItems.forEach((item) => {
-      if (item.children?.some((c) => location.pathname.startsWith(c.to))) {
+      if (
+        item.children?.some(
+          (c) =>
+            location.pathname.startsWith(c.to) ||
+            (c.to === "/leadListing" && location.pathname.startsWith("/leadConfig"))
+        )
+      ) {
         setOpenGroups((prev) => ({ ...prev, [item.key]: true }));
       }
     });
@@ -236,14 +399,22 @@ export function Layout() {
     navigate("/tasks/my-works/board");
   };
 
+  const hasPerm = (perm?: string | string[]) =>
+    !perm || (Array.isArray(perm) ? perm.some((p) => can(p)) : can(perm));
+
+  const permittedItems = navItems
+    .filter((it) => hasPerm(it.perm))
+    .map((it) => (it.children ? { ...it, children: it.children.filter((c) => hasPerm(c.perm)) } : it))
+    .filter((it) => !it.children || it.children.length > 0);
+
   const q = sidebarSearch.trim().toLowerCase();
   const filteredItems = q
-    ? navItems.filter(
+    ? permittedItems.filter(
         (it) =>
           it.label.toLowerCase().includes(q) ||
           it.children?.some((c) => c.label.toLowerCase().includes(q))
       )
-    : navItems;
+    : permittedItems;
 
   return (
     <div className="flex h-screen flex-col bg-[#f8f8fa]">
@@ -469,7 +640,9 @@ export function Layout() {
                     <NavLink
                       to={item.to}
                       className={({ isActive }) =>
-                        `sidebar-item flex items-center gap-2.5 text-sm font-medium ${isActive ? "active" : ""}`
+                        `sidebar-item flex items-center gap-2.5 text-sm font-medium ${
+                          isActive || (item.key === "users" && location.pathname.startsWith("/addRole")) ? "active" : ""
+                        }`
                       }
                     >
                       <span className="material-icons-outlined shrink-0">{item.icon}</span>
@@ -510,7 +683,11 @@ export function Layout() {
                               key={sub.to}
                               to={sub.to}
                               className={({ isActive }) =>
-                                `sidebar-item flex items-center justify-between text-[13px] ${isActive ? "active" : ""}`
+                                `sidebar-item flex items-center justify-between text-[13px] ${
+                                  isActive || (sub.to === "/leadListing" && location.pathname.startsWith("/leadConfig"))
+                                    ? "active"
+                                    : ""
+                                }`
                               }
                             >
                               <span className="truncate">{sub.label}</span>
@@ -717,6 +894,162 @@ export function Layout() {
           </button>
         </div>
       </Modal>
+
+      {/* Global Live Follow-Up Screen Reminder Popup */}
+      {activeReminders.length > 0 && (() => {
+        const safeIdx = Math.min(reminderIdx, activeReminders.length - 1);
+        const { item: rem, minutesUntil, isMeeting } = activeReminders[safeIdx];
+        const busy = reminderBusyId === rem.id;
+        return (
+          <section
+            role="region"
+            aria-live="polite"
+            aria-label="Follow-Up Reminder"
+            className={`fixed bottom-5 right-5 z-50 w-96 max-w-[calc(100vw-2rem)] rounded-2xl border bg-white p-4 shadow-2xl ${
+              isMeeting ? "border-purple-200" : "border-[#fc5e6a]/40"
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    isMeeting
+                      ? "bg-purple-100 text-purple-800"
+                      : "bg-[#fee1e3] text-[#fc5e6a]"
+                  }`}
+                >
+                  <span className="material-icons-outlined !text-[13px]">
+                    {isMeeting ? "videocam" : "phone_in_talk"}
+                  </span>
+                  {isMeeting
+                    ? "Meeting Reminder — 1h window"
+                    : "Call Follow-Up Reminder — 10m window"}
+                </span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                    minutesUntil <= 0
+                      ? "bg-red-100 text-red-700"
+                      : "bg-blue-50 text-[#007aff]"
+                  }`}
+                >
+                  {formatCountdown(minutesUntil)}
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss reminder"
+                title="Dismiss"
+                onClick={() => ackReminder(rem, "dismiss")}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-gray-400 hover:bg-gray-100 hover:text-gray-700"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="mt-2.5">
+              <h4 className="text-sm font-bold text-[#1d1b20]">{rem.title}</h4>
+              {(rem.leadName || rem.leadPhone) && (
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-gray-700">
+                  <span className="material-icons-outlined !text-sm text-gray-400">person</span>
+                  <span className="font-medium">{rem.leadName || "Lead"}</span>
+                  {rem.leadPhone && <span className="text-gray-500">· {rem.leadPhone}</span>}
+                </div>
+              )}
+              <div className="mt-1 flex items-center gap-1.5 text-xs text-gray-500">
+                <span className="material-icons-outlined !text-sm text-gray-400">schedule</span>
+                <span>
+                  {rem.scheduledDate} · {rem.scheduledTime}
+                </span>
+              </div>
+              {isMeeting && rem.meetLink && (
+                <a
+                  href={rem.meetLink}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-purple-700 hover:underline"
+                >
+                  <span className="material-icons-outlined !text-sm">link</span>
+                  Join Meet Link
+                </a>
+              )}
+            </div>
+
+            {reminderError && (
+              <div className="mt-2 rounded-lg bg-red-50 px-2.5 py-1.5 text-[11px] text-red-700">
+                {reminderError}
+              </div>
+            )}
+
+            {activeReminders.length > 1 && (
+              <div className="mt-2.5 flex items-center justify-between border-t border-[#f0f0f0] pt-2 text-[11px] text-gray-500">
+                <span className="rounded-full bg-[#f3f3f3] px-2 py-0.5 font-semibold text-gray-700">
+                  {safeIdx + 1} of {activeReminders.length}
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setReminderIdx(
+                        (i) => (i - 1 + activeReminders.length) % activeReminders.length
+                      )
+                    }
+                    className="rounded border border-[#ececec] px-2 py-0.5 font-medium text-gray-700 hover:bg-gray-50"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReminderIdx((i) => (i + 1) % activeReminders.length)}
+                    className="rounded border border-[#ececec] px-2 py-0.5 font-medium text-gray-700 hover:bg-gray-50"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[#f0f0f0] pt-2.5 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  ackReminder(rem, "dismiss");
+                  navigate(`/followups/list?openFollowUp=${rem.id}`);
+                }}
+                className="rounded-lg bg-[#1d1b20] px-2.5 py-1.5 font-semibold text-white hover:opacity-90"
+              >
+                Open Follow-Up
+              </button>
+              {Boolean(rem.leadId) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    ackReminder(rem, "dismiss");
+                    navigate(`/leadConfig/${rem.leadId}?tab=details&subtab=followups`);
+                  }}
+                  className="rounded-lg border border-[#ececec] px-2.5 py-1.5 font-semibold text-[#007aff] hover:bg-blue-50"
+                >
+                  Open Lead
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => completeReminder(rem)}
+                className="rounded-lg border border-green-300 bg-green-50 px-2.5 py-1.5 font-semibold text-green-700 hover:bg-green-100 disabled:opacity-50"
+              >
+                {busy ? "Saving..." : "Mark Done"}
+              </button>
+              <button
+                type="button"
+                onClick={() => ackReminder(rem, "snooze")}
+                className="rounded-lg border border-[#ececec] px-2.5 py-1.5 font-medium text-gray-600 hover:bg-gray-50"
+              >
+                Snooze 5m
+              </button>
+            </div>
+          </section>
+        );
+      })()}
     </div>
   );
 }

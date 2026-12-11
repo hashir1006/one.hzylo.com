@@ -1,23 +1,40 @@
 import React, { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { api, formatINR } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { ChartCard, Drawer, Modal, PlanGate, StatusBadge } from "../components/ui";
 
 export function ProjectsPage() {
   const navigate = useNavigate();
+  const { can } = useAuth();
   const [projects, setProjects] = useState<any[]>([]);
   const [stages, setStages] = useState<any[]>([]);
+  const [quotations, setQuotations] = useState<any[]>([]);
   const [stageFilter, setStageFilter] = useState("ALL");
   const [search, setSearch] = useState("");
 
   const load = async () => {
-    const [p, st] = await Promise.all([
+    const [p, st, qs] = await Promise.all([
       api<any[]>("/crmapi/allProjects", { method: "POST" }),
-      api<any[]>("/coreapi/account/leadConfig?type=PROJECT_STATUS")
+      api<any[]>("/coreapi/account/leadConfig?type=PROJECT_STATUS"),
+      api<any[]>("/aicoreapi/quotations").catch(() => [])
     ]);
     setProjects(p);
     setStages(st);
+    setQuotations(qs);
+  };
+
+  const quoteLinkFor = (p: any) => {
+    const match =
+      quotations.find((q) => q.contractProjectId === p.id || (q.sourceType === "Projects" && q.sourceId === p.id)) ||
+      (p.leadId ? quotations.find((q) => q.sourceType === "Leads" && q.sourceId === p.leadId) : null);
+    if (!match && !p.leadId && !p.budget) return null;
+    const url = match
+      ? `/quotations?sourceType=${match.sourceType || "Projects"}&sourceId=${match.sourceId || p.id}&quoteId=${match.id}`
+      : p.leadId
+        ? `/quotations?sourceType=Leads&sourceId=${p.leadId}`
+        : `/quotations?sourceType=Projects&sourceId=${p.id}`;
+    return { url, label: match?.status === "Contract Created" ? "Contract BOQ" : "Quotations / Contract" };
   };
 
   useEffect(() => {
@@ -40,9 +57,11 @@ export function ProjectsPage() {
           <h1 className="text-xl font-bold">Projects</h1>
           <span className="card-surface px-3 py-1 text-xs font-semibold">Projects Count: {filtered.length}</span>
         </div>
-        <button onClick={() => navigate("/addProject")} className="btn-primary px-4 py-2 text-xs">
-          + New Project
-        </button>
+        {can("execution.projects.add_edit") && (
+          <button onClick={() => navigate("/addProject")} className="btn-primary px-4 py-2 text-xs">
+            + New Project
+          </button>
+        )}
       </div>
 
       <div className="card-surface p-4">
@@ -77,15 +96,39 @@ export function ProjectsPage() {
                   <td className="p-2.5 font-semibold">#{p.id}</td>
                   <td className="p-2.5">{p.clientName}</td>
                   <td className="p-2.5">{p.phone}</td>
-                  <td className="p-2.5 font-semibold">{p.projectName}</td>
+                  <td className="p-2.5 font-semibold">
+                    <div>{p.projectName}</div>
+                    <div className="mt-0.5 flex flex-wrap gap-1">
+                      {p.leadId && (
+                        <Link
+                          to={`/leadConfig/${p.leadId}`}
+                          className="inline-block rounded-full bg-[#fee1e3] px-2 py-0.5 text-[10px] font-semibold text-[#fc5e6a] hover:underline"
+                        >
+                          From Lead LD-{String(p.leadId).padStart(4, "0")}
+                        </Link>
+                      )}
+                      {(() => {
+                        const ql = quoteLinkFor(p);
+                        return ql ? (
+                          <Link
+                            to={ql.url}
+                            className="inline-block rounded-full bg-[#f3e8ff] px-2 py-0.5 text-[10px] font-semibold text-[#9333ea] hover:underline"
+                          >
+                            {ql.label}
+                          </Link>
+                        ) : null;
+                      })()}
+                    </div>
+                  </td>
                   <td className="p-2.5">
                     <select
                       value={p.stage}
+                      disabled={!can("execution.projects.add_edit")}
                       onChange={async (e) => {
                         await api(`/crmapi/projects/${p.id}`, { method: "PATCH", body: JSON.stringify({ stage: e.target.value }) });
                         await load();
                       }}
-                      className="rounded-full bg-[#BFE1F6] px-2.5 py-1 text-xs font-medium"
+                      className="rounded-full bg-[#BFE1F6] px-2.5 py-1 text-xs font-medium disabled:opacity-70"
                     >
                       {stages.map((s) => <option key={s.id} value={s.name}>{s.name}</option>)}
                     </select>
@@ -304,7 +347,7 @@ export function MeasurementSheetPage() {
 }
 
 export function TasksPage({ mode }: { mode: "my" | "all" | "reviews" }) {
-  const { user } = useAuth();
+  const { user, can } = useAuth();
   const [tasks, setTasks] = useState<any[]>([]);
   const [view, setView] = useState<"Board" | "Table" | "Calendar" | "Dashboard">("Board");
   const [selected, setSelected] = useState<any>(null);
@@ -374,7 +417,17 @@ export function TasksPage({ mode }: { mode: "my" | "all" | "reviews" }) {
                       </div>
                       <div className="mt-1.5 text-xs font-semibold text-[#1d1b20]">{t.title}</div>
                       <div className="mt-2 flex items-center justify-between text-[11px] text-gray-500">
-                        <span>{t.projectOrLeadName || "General"}</span>
+                        {t.projectOrLeadType === "Lead" && t.projectOrLeadId ? (
+                          <Link
+                            to={`/leadConfig/${t.projectOrLeadId}?tab=plan`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="rounded-full bg-[#fee1e3] px-2 py-0.5 font-medium text-[#fc5e6a] hover:underline"
+                          >
+                            {t.projectOrLeadName || `Lead #${t.projectOrLeadId}`}
+                          </Link>
+                        ) : (
+                          <span>{t.projectOrLeadName || "General"}</span>
+                        )}
                         <span>{t.dueDate || "No due date"}</span>
                       </div>
                     </div>
@@ -478,16 +531,18 @@ export function TasksPage({ mode }: { mode: "my" | "all" | "reviews" }) {
                 >
                   Send for Review
                 </button>
-                <button
-                  onClick={async () => {
-                    await api(`/coreapi/tasks/${selected.id}`, { method: "DELETE" });
-                    setSelected(null);
-                    await load();
-                  }}
-                  className="rounded-lg border border-red-200 px-3 py-1.5 text-red-600"
-                >
-                  Delete Task
-                </button>
+                {can("tasks.delete") && (
+                  <button
+                    onClick={async () => {
+                      await api(`/coreapi/tasks/${selected.id}`, { method: "DELETE" });
+                      setSelected(null);
+                      await load();
+                    }}
+                    className="rounded-lg border border-red-200 px-3 py-1.5 text-red-600"
+                  >
+                    Delete Task
+                  </button>
+                )}
               </div>
               <h2 className="text-base font-bold">{selected.title}</h2>
               <p className="text-gray-600">{selected.description || "No description."}</p>

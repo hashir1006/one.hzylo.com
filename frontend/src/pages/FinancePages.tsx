@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { api, formatINR } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { Modal, PlanGate, StatusBadge } from "../components/ui";
@@ -170,10 +171,24 @@ export function FinanceApprovalsPage() {
 
 export function PaymentsPage() {
   const [rows, setRows] = useState<any[]>([]);
+  const [slabCounts, setSlabCounts] = useState<Record<number, number>>({});
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ project_id: 1, tx_type: "FundReceived", party_name: "Client", amount: 100000, mode: "Bank Transfer" });
 
-  const load = () => api<any>("/coreapi/financial/projects-payments", { method: "POST" }).then((d) => setRows(d.paymentsDataList || []));
+  const load = async () => {
+    const [d, recs] = await Promise.all([
+      api<any>("/coreapi/financial/projects-payments", { method: "POST" }),
+      api<any[]>("/coreapi/financial/transactions?tx_type=Receivable").catch(() => [])
+    ]);
+    setRows(d.paymentsDataList || []);
+    const counts: Record<number, number> = {};
+    for (const t of recs) {
+      if (/Contract|Slab|MAK1-/i.test(`${t.notes || ""} ${t.referenceNo || ""}`)) {
+        counts[t.projectId] = (counts[t.projectId] || 0) + 1;
+      }
+    }
+    setSlabCounts(counts);
+  };
   useEffect(() => {
     load();
   }, []);
@@ -213,9 +228,16 @@ export function PaymentsPage() {
           </thead>
           <tbody>
             {rows.map((r) => (
-              <tr key={r.id} className="border-b">
+              <tr key={r.id} className={`border-b ${slabCounts[r.id] ? "bg-purple-50/40" : ""}`}>
                 <td className="p-2">{r.clientName}</td>
-                <td className="p-2 font-semibold">{r.projectName}</td>
+                <td className="p-2 font-semibold">
+                  <div>{r.projectName}</div>
+                  {slabCounts[r.id] && (
+                    <Link to={`/quotations?sourceType=Projects&sourceId=${r.id}`} className="inline-block rounded-full bg-[#f3e8ff] px-2 py-0.5 text-[10px] font-semibold text-[#9333ea] hover:underline">
+                      Contract Slabs ({slabCounts[r.id]})
+                    </Link>
+                  )}
+                </td>
                 <td className="p-2">{formatINR(r.projectValue)}</td>
                 <td className="p-2 text-green-600">{formatINR(r.fundsReceived)}</td>
                 <td className="p-2">{formatINR(r.totalReceivables)}</td>
@@ -350,9 +372,18 @@ export function LedgerPage({ mode }: { mode: "payables" | "receivables" | "tds" 
               <tr><th className="p-2">Project</th><th className="p-2">Party</th><th className="p-2">Amount</th><th className="p-2">TDS</th><th className="p-2">Due/Date</th><th className="p-2">Status</th><th className="p-2">Action</th></tr>
             </thead>
             <tbody>
-              {rows.map((r) => (
-                <tr key={r.id} className="border-b">
-                  <td className="p-2 font-medium">{r.projectName}</td>
+              {rows.map((r) => {
+                const isSlab = /Contract|Slab|MAK1-/i.test(`${r.notes || ""} ${r.referenceNo || ""}`);
+                return (
+                <tr key={r.id} className={`border-b ${isSlab ? "bg-purple-50/40" : ""}`}>
+                  <td className="p-2 font-medium">
+                    <div>{r.projectName}</div>
+                    {isSlab && (
+                      <Link to={`/quotations?sourceType=Projects&sourceId=${r.projectId}`} title={r.notes} className="inline-block rounded-full bg-[#f3e8ff] px-2 py-0.5 text-[10px] font-semibold text-[#9333ea] hover:underline">
+                        Contract Slab
+                      </Link>
+                    )}
+                  </td>
                   <td className="p-2">{r.partyName}</td>
                   <td className="p-2 font-bold">{formatINR(r.amount)}</td>
                   <td className="p-2">{formatINR(r.tdsAmount)} ({r.tdsRate}%)</td>
@@ -366,7 +397,8 @@ export function LedgerPage({ mode }: { mode: "payables" | "receivables" | "tds" 
                     )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

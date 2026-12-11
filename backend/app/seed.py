@@ -6,9 +6,44 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from .auth import hash_password
+from .permissions import ALL_PERMISSION_KEYS
+
+
+def load_boq_seed_data():
+    """Load app.boq_seed_data, tolerating JSON 'null' literals if present."""
+    import sys
+    import types
+    from pathlib import Path
+
+    if "app.boq_seed_data" in sys.modules:
+        return sys.modules["app.boq_seed_data"]
+    try:
+        from . import boq_seed_data as mod
+        return mod
+    except NameError:
+        path = Path(__file__).with_name("boq_seed_data.py")
+        ns: dict = {"null": None, "__name__": "app.boq_seed_data"}
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), ns)
+        mod = types.ModuleType("app.boq_seed_data")
+        mod.__dict__.update(ns)
+        sys.modules["app.boq_seed_data"] = mod
+        return mod
+
+
+_boq_seed = load_boq_seed_data()
+MASTER_DATA_BOQ = _boq_seed.MASTER_DATA_BOQ
+DEFAULT_MATERIAL_SPECS = _boq_seed.DEFAULT_MATERIAL_SPECS
+DEFAULT_PAYMENT_SLABS = _boq_seed.DEFAULT_PAYMENT_SLABS
+DEFAULT_TERMS_TEXT = _boq_seed.DEFAULT_TERMS_TEXT
+DEFAULT_COMPANY_DETAILS = _boq_seed.DEFAULT_COMPANY_DETAILS
+CANONICAL_ROOM_ORDER = _boq_seed.CANONICAL_ROOM_ORDER
+STANDARD_2BHK_TEMPLATE_ITEMS = _boq_seed.STANDARD_2BHK_TEMPLATE_ITEMS
+STANDARD_3BHK_TEMPLATE_ITEMS = _boq_seed.STANDARD_3BHK_TEMPLATE_ITEMS
 from .models import (
     Announcement,
     AttendanceRecord,
+    BoqMasterItem,
+    BoqMasterRequest,
     CallLog,
     ChatMessage,
     ChatThread,
@@ -23,6 +58,7 @@ from .models import (
     InventoryItem,
     Invoice,
     Lead,
+    LeadActivity,
     LeaveRequest,
     MeasurementSheet,
     Notification,
@@ -154,11 +190,203 @@ WORKING_MODELS = [
 ]
 
 
+_BAH_PERMS = [
+    k for k in ALL_PERMISSION_KEYS
+    if k not in {
+        "sales.leads.phone_masking",
+        "sales.leads.delete",
+        "execution.projects.delete",
+        "tasks.delete",
+        "quotations.delete",
+        "drive.delete",
+        "users.role_management",
+    }
+]
+
+ROLE_DEFINITIONS: list[tuple[str, str, bool, list[str]]] = [
+    # 4 Custom Roles (is_global=False)
+    (
+        "Designer Pro",
+        "Senior design role with full quotations, virtual tours, inspirations, and project collaboration",
+        False,
+        [
+            "dashboard.view", "execution.projects.all", "execution.timeline.view",
+            "tasks.all", "tasks.add_edit", "quotations.all", "quotations.add_edit",
+            "inspirations.view", "inspirations.upload", "virtual_tour.view", "virtual_tour.add_edit",
+            "style_quiz.view", "drive.view", "drive.upload", "communication.*",
+            "attendance.my", "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Project Head",
+        "Heads execution, procurement, inventory, and team task management across all projects",
+        False,
+        [
+            "dashboard.view", "execution.projects.all", "execution.projects.add_edit", "execution.timeline.view",
+            "tasks.all", "tasks.add_edit", "tasks.delete", "procurement.*", "inventory.*",
+            "vendors.view", "vendors.add_edit", "drive.view", "drive.upload", "drive.delete",
+            "communication.*", "attendance.all", "attendance.approve_leave", "reports.projects",
+            "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Project Manager",
+        "Execution, projects, tasks, and procurement",
+        False,
+        [
+            "dashboard.view", "execution.projects.all", "execution.projects.add_edit", "execution.timeline.view",
+            "tasks.all", "tasks.add_edit", "procurement.view", "procurement.add_edit",
+            "inventory.view", "vendors.view", "drive.view", "drive.upload",
+            "communication.*", "attendance.my", "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Sales Manager",
+        "Manages all leads, sales team pipeline, quotations, and sales reports",
+        False,
+        [
+            "dashboard.view", "sales.leads.all", "sales.leads.add_edit", "sales.leads.promote",
+            "sales.leads.export", "sales.followups.view", "sales.insights.view",
+            "quotations.all", "quotations.add_edit", "quotations.approve",
+            "communication.*", "tasks.my", "tasks.all", "tasks.add_edit",
+            "attendance.all", "reports.sales", "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    # 9 Global Roles (is_global=True)
+    (
+        "Admin",
+        "Full access to all modules, settings, and user management",
+        True,
+        ["all"],
+    ),
+    (
+        "Business Automation Head",
+        "Head of Business Automation have all rights like Admin but can not remove Admin or delete funds or documents etc.",
+        True,
+        _BAH_PERMS,
+    ),
+    (
+        "Telecalling Executive",
+        "Outbound & inbound telecalling with masked lead phone numbers and follow-ups",
+        True,
+        [
+            "dashboard.view", "sales.leads.add_edit", "sales.leads.phone_masking", "sales.followups.view",
+            "communication.*", "tasks.my", "attendance.my", "users.profile",
+            "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Sales Executive",
+        "Handles assigned leads with masked phone numbers, follow-ups, and personal tasks",
+        True,
+        [
+            "dashboard.view", "sales.leads.phone_masking", "sales.leads.add_edit", "sales.leads.promote",
+            "sales.followups.view", "tasks.my", "attendance.my", "communication.*",
+            "inspirations.view", "inspirations.upload", "quotations.my", "quotations.add_edit",
+            "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Procurement Manager",
+        "Manages material requests, RFQs, purchase orders, inventory, and vendors",
+        True,
+        [
+            "dashboard.view", "procurement.*", "inventory.*", "vendors.*",
+            "execution.projects.all", "tasks.my", "drive.view", "communication.*",
+            "attendance.my", "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Finance Manager",
+        "Manages petty cash approvals, project payments, invoices, and finance reports",
+        True,
+        [
+            "dashboard.view", "finance.*", "invoice.*", "order_management.*", "reports.finance",
+            "tasks.my", "drive.view", "communication.*", "attendance.my",
+            "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Supervisor",
+        "Site supervision, project timeline tracking, and assigned site tasks",
+        True,
+        [
+            "dashboard.view", "execution.projects.all", "execution.timeline.view",
+            "tasks.my", "tasks.add_edit", "attendance.my", "communication.*",
+            "drive.view", "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Designer",
+        "Inspirations, virtual tours, style quiz, quotations, and design tasks",
+        True,
+        [
+            "dashboard.view", "inspirations.*", "virtual_tour.*", "style_quiz.view",
+            "quotations.my", "quotations.add_edit", "tasks.my", "tasks.add_edit",
+            "drive.view", "drive.upload", "communication.*", "attendance.my",
+            "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+    (
+        "Manager",
+        "Cross-functional manager with team visibility, leave approvals, and reports",
+        True,
+        [
+            "dashboard.view", "sales.leads.all", "execution.projects.all",
+            "tasks.all", "tasks.add_edit", "attendance.all", "attendance.approve_leave",
+            "communication.*", "reports.*", "users.profile", "profile.view", "support.view", "logout.view",
+        ],
+    ),
+]
+
+
+def _sync_roles(db: Session) -> None:
+    existing = {r.name: r for r in db.query(Role).all()}
+    for rname, desc, is_glob, perms in ROLE_DEFINITIONS:
+        r = existing.get(rname)
+        if not r:
+            db.add(Role(name=rname, description=desc, is_global=is_glob, permissions_json=json.dumps(perms)))
+        else:
+            r.description = desc
+            r.is_global = is_glob
+            r.permissions_json = json.dumps(perms)
+    db.flush()
+
+
 def seed_db(db: Session) -> None:
+    now = datetime.now(timezone.utc)
     if db.query(Organization).first():
+        if db.query(Role).count() < len(ROLE_DEFINITIONS):
+            _sync_roles(db)
+            # Upgrade legacy 12 seeded users to match the 13-role structure if still on old roles
+            legacy_updates = {
+                "admin@one.hzylo.local": ("Admin", None, now),
+                "kavita@one.hzylo.local": ("Admin", None, now),
+                "rohan@one.hzylo.local": ("Admin", 1, now - timedelta(days=1)),
+                "sneha@one.hzylo.local": ("Admin", None, now - timedelta(days=3)),
+                "amit@one.hzylo.local": ("Sales Executive", 2, now),
+                "priya@one.hzylo.local": ("Sales Executive", 2, now - timedelta(days=1)),
+                "vikram@one.hzylo.local": ("Sales Executive", 2, now - timedelta(days=3)),
+                "neha@one.hzylo.local": ("Sales Executive", 2, now - timedelta(days=60)),
+                "arjun@one.hzylo.local": ("Sales Executive", 3, now),
+                "pooja@one.hzylo.local": ("Sales Executive", 4, now - timedelta(days=1)),
+                "siddharth@one.hzylo.local": ("Designer Pro", 4, now - timedelta(days=3)),
+                "ananya@one.hzylo.local": ("Sales Manager", 3, now),
+            }
+            for em, (rname, mid, active_at) in legacy_updates.items():
+                u = db.query(User).filter(User.email == em).first()
+                if u:
+                    u.role_name = rname
+                    u.manager_id = mid
+                    u.last_active_at = active_at
+            for old_role in ("Sales", "Accountant"):
+                if db.query(User).filter(User.role_name == old_role).count() == 0:
+                    db.query(Role).filter(Role.name == old_role).delete()
+            db.commit()
+        _backfill_sales_data(db, now)
+        _backfill_quotation_data(db, now)
         return
 
-    now = datetime.now(timezone.utc)
     today = now.strftime("%Y-%m-%d")
 
     org = Organization(
@@ -170,29 +398,22 @@ def seed_db(db: Session) -> None:
     )
     db.add(org)
 
-    for rname, desc in [
-        ("Admin", "Full access to all modules and settings"),
-        ("Project Manager", "Execution, projects, tasks, and procurement"),
-        ("Sales", "Leads, follow-ups, quotations, and workspace"),
-        ("Designer", "Inspirations, virtual tours, quotations, and tasks"),
-        ("Accountant", "Petty finance, approvals, invoices, and payments"),
-    ]:
-        db.add(Role(name=rname, description=desc))
+    _sync_roles(db)
 
     admin_pw = hash_password("hzylo123")
     users = [
-        User(name="BHUSHAN Dehadray", email="admin@one.hzylo.local", phone="+919800000001", dob="1990-05-14", password_hash=admin_pw, role_name="Admin"),
-        User(name="Kavita Mehta", email="kavita@one.hzylo.local", phone="+919800000002", dob="1992-08-21", password_hash=admin_pw, role_name="Project Manager", manager_id=1),
-        User(name="Rohan Kulkarni", email="rohan@one.hzylo.local", phone="+919800000003", dob="1994-03-11", password_hash=admin_pw, role_name="Sales", manager_id=1),
-        User(name="Sneha Joshi", email="sneha@one.hzylo.local", phone="+919800000004", dob="1995-11-02", password_hash=admin_pw, role_name="Designer", manager_id=1),
-        User(name="Amit Verma", email="amit@one.hzylo.local", phone="+919800000005", dob="1991-07-19", password_hash=admin_pw, role_name="Accountant", manager_id=1),
-        User(name="Priya Nair", email="priya@one.hzylo.local", phone="+919800000006", dob="1996-01-25", password_hash=admin_pw, role_name="Designer", manager_id=2),
-        User(name="Vikram Deshmukh", email="vikram@one.hzylo.local", phone="+919800000007", dob="1989-09-30", password_hash=admin_pw, role_name="Project Manager", manager_id=1),
-        User(name="Neha Patil", email="neha@one.hzylo.local", phone="+919800000008", dob="1993-12-09", password_hash=admin_pw, role_name="Sales", manager_id=1),
-        User(name="Arjun Rao", email="arjun@one.hzylo.local", phone="+919800000009", dob="1994-04-17", password_hash=admin_pw, role_name="Sales", manager_id=3),
-        User(name="Pooja Sharma", email="pooja@one.hzylo.local", phone="+919800000010", dob="1997-06-22", password_hash=admin_pw, role_name="Designer", manager_id=4),
-        User(name="Siddharth Kapoor", email="siddharth@one.hzylo.local", phone="+919800000011", dob="1992-02-05", password_hash=admin_pw, role_name="Project Manager", manager_id=1),
-        User(name="Ananya Iyer", email="ananya@one.hzylo.local", phone="+919800000012", dob="1995-10-14", password_hash=admin_pw, role_name="Sales", manager_id=1),
+        User(name="BHUSHAN Dehadray", email="admin@one.hzylo.local", phone="+919800000001", dob="1990-05-14", password_hash=admin_pw, role_name="Admin", manager_id=None, last_active_at=now),
+        User(name="Kavita Mehta", email="kavita@one.hzylo.local", phone="+919800000002", dob="1992-08-21", password_hash=admin_pw, role_name="Admin", manager_id=None, last_active_at=now),
+        User(name="Rohan Kulkarni", email="rohan@one.hzylo.local", phone="+919800000003", dob="1994-03-11", password_hash=admin_pw, role_name="Admin", manager_id=1, last_active_at=now - timedelta(days=1)),
+        User(name="Sneha Joshi", email="sneha@one.hzylo.local", phone="+919800000004", dob="1995-11-02", password_hash=admin_pw, role_name="Admin", manager_id=None, last_active_at=now - timedelta(days=3)),
+        User(name="Amit Verma", email="amit@one.hzylo.local", phone="+919800000005", dob="1991-07-19", password_hash=admin_pw, role_name="Sales Executive", manager_id=2, last_active_at=now),
+        User(name="Priya Nair", email="priya@one.hzylo.local", phone="+919800000006", dob="1996-01-25", password_hash=admin_pw, role_name="Sales Executive", manager_id=2, last_active_at=now - timedelta(days=1)),
+        User(name="Vikram Deshmukh", email="vikram@one.hzylo.local", phone="+919800000007", dob="1989-09-30", password_hash=admin_pw, role_name="Sales Executive", manager_id=2, last_active_at=now - timedelta(days=3)),
+        User(name="Neha Patil", email="neha@one.hzylo.local", phone="+919800000008", dob="1993-12-09", password_hash=admin_pw, role_name="Sales Executive", manager_id=2, last_active_at=now - timedelta(days=60)),
+        User(name="Arjun Rao", email="arjun@one.hzylo.local", phone="+919800000009", dob="1994-04-17", password_hash=admin_pw, role_name="Sales Executive", manager_id=3, last_active_at=now),
+        User(name="Pooja Sharma", email="pooja@one.hzylo.local", phone="+919800000010", dob="1997-06-22", password_hash=admin_pw, role_name="Sales Executive", manager_id=4, last_active_at=now - timedelta(days=1)),
+        User(name="Siddharth Kapoor", email="siddharth@one.hzylo.local", phone="+919800000011", dob="1992-02-05", password_hash=admin_pw, role_name="Designer Pro", manager_id=4, last_active_at=now - timedelta(days=3)),
+        User(name="Ananya Iyer", email="ananya@one.hzylo.local", phone="+919800000012", dob="1995-10-14", password_hash=admin_pw, role_name="Sales Manager", manager_id=3, last_active_at=now),
     ]
     db.add_all(users)
     db.flush()
@@ -226,26 +447,34 @@ def seed_db(db: Session) -> None:
         db.add(ConfigOption(id=f"CM_{mid}", config_type="CONTRACTOR_MODEL", name=name, sort_order=int(mid)))
 
     lead_samples = [
-        ("Aarav Deshpande", "+919822011223", "aarav@example.com", "Koregaon Park 4BHK", "Hot", "30-50 L", "Full Turnkey", "Residential", "Website", 3800000, "Pune", "Maharashtra", True, 5, "Looking for modern contemporary interior + wardrobe execution."),
-        ("Meera Gokhale", "+919822011224", "meera@example.com", "Baner Skyline Villa", "Estimate Shared", "50L-1Cr", "Full Turnkey", "Residential", "Referral", 5600000, "Pune", "Maharashtra", True, 5, "BOQ shared for kitchen and master suite."),
-        ("Karan Malhotra", "+919822011225", "karan@example.com", "Viman Nagar Office HQ", "Meeting Done", "20-30 L", "Planning & Design Only", "Commercial", "Google Ads", 2400000, "Pune", "Maharashtra", False, 4, "Tech office acoustic partitions and workstations."),
-        ("Divya Nair", "+919822011226", "divya@example.com", "Hinjewadi Studio 2BHK", "Follow-Up Scheduled", "10-20 L", "Modular Woodwork", "Residential", "Facebook Ads", 1450000, "Pune", "Maharashtra", True, 4, "Callback scheduled for laminate finishes."),
-        ("Nikhil Sawant", "+919822011227", "nikhil@example.com", "Bandra Seaface Duplex", "In Negotiation", "50L-1Cr", "Full Turnkey", "Residential", "Architect", 6500000, "Mumbai", "Maharashtra", True, 5, "Finalizing marble flooring and ceiling allowance."),
-        ("Tanvi Joshi", "+919822011228", "tanvi@example.com", "Indiranagar Cafe Space", "Qualifying", "10-20 L", "Full Turnkey", "Commercial", "Instagram", 1600000, "Bengaluru", "Karnataka", False, 3, "Boutique coffee bar with brass pendant lighting."),
-        ("Rajeshwar Rao", "+919822011229", "rajesh@example.com", "Kothrud Penthouse", "Converted", "30-50 L", "Full Turnkey", "Residential", "Referral", 4200000, "Pune", "Maharashtra", True, 5, "Converted to active execution project."),
-        ("Sonal Gupta", "+919822011230", "sonal@example.com", "Wakad Emerald 3BHK", "Visit Planned", "10-20 L", "Design Now - Execution Later", "Residential", "Justdial", 1800000, "Pune", "Maharashtra", False, 4, "Site measurement booked for Tuesday."),
-        ("Varun Sethi", "+919822011231", "varun@example.com", "Aundh Clinic Fitout", "Created", "8 - 10 Lac", "Modular Woodwork", "Commercial", "Walk-in", 900000, "Pune", "Maharashtra", False, 3, "Reception counter & consultation cabinetry."),
-        ("Isha Chauhan", "+919822011232", "isha@example.com", "Powai Lakeview 3BHK", "Lost", "20-30 L", "Full Turnkey", "Residential", "Website", 0, "Mumbai", "Maharashtra", False, 2, "Client postponed possession by 18 months."),
+        ("Aarav Deshpande", "+919822011223", "aarav@example.com", "Koregaon Park 4BHK", "Hot", "30-50 L", "Full Turnkey", "Residential", "Website", 3800000, "Pune", "Maharashtra", True, 5, "Looking for modern contemporary interior + wardrobe execution.", 1, 1, 4),
+        ("Meera Gokhale", "+919822011224", "meera@example.com", "Baner Skyline Villa", "Estimate Shared", "50L-1Cr", "Full Turnkey", "Residential", "Referral", 5600000, "Pune", "Maharashtra", True, 5, "BOQ shared for kitchen and master suite.", 12, 5, 9),
+        ("Karan Malhotra", "+919822011225", "karan@example.com", "Viman Nagar Office HQ", "Meeting Done", "20-30 L", "Planning & Design Only", "Commercial", "Google Ads", 2400000, "Pune", "Maharashtra", False, 4, "Tech office acoustic partitions and workstations.", 3, 3, 14),
+        ("Divya Nair", "+919822011226", "divya@example.com", "Hinjewadi Studio 2BHK", "Follow-Up Scheduled", "10-20 L", "Modular Woodwork", "Residential", "Facebook Ads", 1450000, "Pune", "Maharashtra", True, 4, "Callback scheduled for laminate finishes.", 3, 6, 18),
+        ("Nikhil Sawant", "+919822011227", "nikhil@example.com", "Bandra Seaface Duplex", "In Negotiation", "50L-1Cr", "Full Turnkey", "Residential", "Architect", 6500000, "Mumbai", "Maharashtra", True, 5, "Finalizing marble flooring and ceiling allowance.", 12, 7, 25),
+        ("Tanvi Joshi", "+919822011228", "tanvi@example.com", "Indiranagar Cafe Space", "Qualifying", "10-20 L", "Full Turnkey", "Commercial", "Instagram", 1600000, "Bengaluru", "Karnataka", False, 3, "Boutique coffee bar with brass pendant lighting.", 6, 6, 31),
+        ("Rajeshwar Rao", "+919822011229", "rajesh@example.com", "Kothrud Penthouse", "Converted", "30-50 L", "Full Turnkey", "Residential", "Referral", 4200000, "Pune", "Maharashtra", True, 5, "Converted to active execution project.", 1, 1, 38),
+        ("Sonal Gupta", "+919822011230", "sonal@example.com", "Wakad Emerald 3BHK", "Visit Planned", "10-20 L", "Design Now - Execution Later", "Residential", "Justdial", 1800000, "Pune", "Maharashtra", False, 4, "Site measurement booked for Tuesday.", 5, 5, 42),
+        ("Varun Sethi", "+919822011231", "varun@example.com", "Aundh Clinic Fitout", "Created", "8 - 10 Lac", "Modular Woodwork", "Commercial", "Walk-in", 900000, "Pune", "Maharashtra", False, 3, "Reception counter & consultation cabinetry.", 8, 8, 2),
+        ("Isha Chauhan", "+919822011232", "isha@example.com", "Powai Lakeview 3BHK", "Lost", "20-30 L", "Full Turnkey", "Residential", "Website", 0, "Mumbai", "Maharashtra", False, 2, "Client postponed possession by 18 months.", 9, 9, 55),
+        ("Rohan Verma", "+919822011233", "rohan.v@example.com", "Jubilee Hills Residence", "Converted", "50L-1Cr", "Full Turnkey", "Residential", "Channel Partner", 5200000, "Hyderabad", "Telangana", True, 5, "Advance cheque received and design signed off.", 12, 5, 48),
+        ("Anjali Deshmukh", "+919822011234", "anjali.d@example.com", "Nagpur Civil Lines Villa", "Requirement Gathered", "20-30 L", "Full Turnkey", "Residential", "WhatsApp", 2600000, "Nagpur", "Maharashtra", True, 4, "Floor plan shared on WhatsApp; wants teak accents.", 7, 7, 12),
+        ("Siddhant Mehta", "+919822011235", "siddhant.m@example.com", "SG Highway Showroom", "Converted", "30-50 L", "Planning & Design Only", "Commercial", "Builder Tie-up", 3100000, "Ahmedabad", "Gujarat", True, 5, "Converted after design pitch presentation.", 12, 12, 63),
+        ("Kavya Krishnan", "+919822011236", "kavya.k@example.com", "Whitefield Courtyard 3BHK", "Pending on Client Decision", "20-30 L", "Modular Woodwork", "Residential", "Houzz", 2150000, "Bengaluru", "Karnataka", True, 4, "Comparing Hettich vs Blum hardware quote.", 9, 9, 22),
+        ("Pranav Kapoor", "+919822011237", "pranav.k@example.com", "DLF Phase 4 Duplex", "Hot", "50L-1Cr", "Full Turnkey", "Residential", "Google Ads", 6200000, "Gurugram", "Haryana", True, 5, "Ready to start civil & false ceiling next month.", 8, 8, 6),
+        ("Shruti Kulkarni", "+919822011238", "shruti.k@example.com", "Kalyani Nagar Loft", "Converted", "10-20 L", "Remote Designing", "Residential", "Instagram", 1350000, "Pune", "Maharashtra", True, 4, "Remote design package confirmed.", 6, 6, 74),
     ]
     lead_objs = []
-    for i, (cn, ph, em, pn, st, bg, sc, pt, src, val, city, state, prosp, rat, rem) in enumerate(lead_samples):
+    for i, (cn, ph, em, pn, st, bg, sc, pt, src, val, city, state, prosp, rat, rem, so_id, as_id, age_days) in enumerate(lead_samples):
+        created_dt = now - timedelta(days=age_days)
         l = Lead(
             client_name=cn, phone=ph, email=em, project_name=pn, status=st, budget=bg,
             scope=sc, project_type=pt, source=src, lead_value=val, city=city, state=state,
             is_prospect=prosp, rating=rat, latest_remark=rem, description=rem,
-            sales_owner_id=1 if i % 2 == 0 else 3, assigned_to_id=1 if i < 6 else 3,
+            sales_owner_id=so_id, assigned_to_id=as_id,
             tentative_start_date=(now + timedelta(days=15 + i * 3)).strftime("%Y-%m-%d"),
-            created_at=now - timedelta(days=20 - i),
+            created_at=created_dt,
+            updated_at=created_dt + timedelta(days=min(age_days, 2)),
         )
         db.add(l)
         lead_objs.append(l)
@@ -276,15 +505,49 @@ def seed_db(db: Session) -> None:
         proj_objs.append(p)
     db.flush()
 
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    in_2_days = (now + timedelta(days=2)).strftime("%Y-%m-%d")
+    in_4_days = (now + timedelta(days=4)).strftime("%Y-%m-%d")
+    ago_2_days = (now - timedelta(days=2)).strftime("%Y-%m-%d")
+    ago_4_days = (now - timedelta(days=4)).strftime("%Y-%m-%d")
+
     db.add_all([
         FollowUp(lead_id=lead_objs[0].id, followup_type="Callback", assignee_id=1, title="Discuss Italian marble quotation options", scheduled_date=today, scheduled_time="11:30", priority="High", status="Pending", notes="Client prefers statuario finish."),
-        FollowUp(lead_id=lead_objs[2].id, followup_type="Meeting", assignee_id=1, title="Acoustic & lighting walkthrough at Viman Nagar", meet_link="https://meet.google.com/hzylo-demo-01", duration_minutes=45, scheduled_date=today, scheduled_time="16:00", priority="Medium", status="Pending"),
-        FollowUp(lead_id=lead_objs[3].id, followup_type="Callback", assignee_id=3, title="Confirm wardrobe laminate samples", scheduled_date=(now - timedelta(days=1)).strftime("%Y-%m-%d"), scheduled_time="14:00", priority="Medium", status="Missed"),
+        FollowUp(lead_id=lead_objs[2].id, followup_type="Meeting", assignee_id=3, title="Acoustic & lighting walkthrough at Viman Nagar", meet_link="https://meet.google.com/hzylo-demo-01", duration_minutes=45, scheduled_date=today, scheduled_time="16:00", priority="Medium", status="Pending"),
+        FollowUp(lead_id=lead_objs[3].id, followup_type="Callback", assignee_id=6, title="Confirm wardrobe laminate samples", scheduled_date=yesterday, scheduled_time="14:00", priority="Medium", status="Missed"),
+        FollowUp(lead_id=lead_objs[1].id, followup_type="Meeting", assignee_id=5, title="Review modular kitchen BOQ revisions", meet_link="https://meet.google.com/hzylo-boq-02", duration_minutes=45, scheduled_date=today, scheduled_time="15:00", priority="High", status="Pending", notes="Walk through BWP ply vs HDHMR pricing."),
+        FollowUp(lead_id=lead_objs[7].id, followup_type="Callback", assignee_id=5, title="Confirm site measurement access pass", scheduled_date=yesterday, scheduled_time="11:00", priority="High", status="Done", notes="Society permission confirmed."),
+        FollowUp(lead_id=lead_objs[4].id, followup_type="Meeting", assignee_id=7, title="Bandra Duplex marble selection meeting", meet_link="https://meet.google.com/hzylo-bandra-03", duration_minutes=60, scheduled_date=tomorrow, scheduled_time="12:00", priority="High", status="Pending"),
+        FollowUp(lead_id=lead_objs[11].id, followup_type="Callback", assignee_id=7, title="Share Nagpur villa teakwood finish deck", scheduled_date=ago_2_days, scheduled_time="17:00", priority="Medium", status="Done"),
+        FollowUp(lead_id=lead_objs[8].id, followup_type="Callback", assignee_id=8, title="Introductory discovery call for Aundh Clinic", scheduled_date=today, scheduled_time="12:30", priority="Medium", status="Pending"),
+        FollowUp(lead_id=lead_objs[14].id, followup_type="Meeting", assignee_id=8, title="DLF Phase 4 Duplex false ceiling walkthrough", meet_link="https://meet.google.com/hzylo-dlf-04", duration_minutes=45, scheduled_date=in_2_days, scheduled_time="11:00", priority="High", status="Pending"),
+        FollowUp(lead_id=lead_objs[13].id, followup_type="Callback", assignee_id=9, title="Follow up on hardware brand choice", scheduled_date=tomorrow, scheduled_time="16:30", priority="Medium", status="Rescheduled", notes="Moved by 1 day at client request."),
+        FollowUp(lead_id=lead_objs[9].id, followup_type="Callback", assignee_id=9, title="Check revised possession timeline", scheduled_date=ago_4_days, scheduled_time="10:30", priority="Low", status="Cancelled", notes="Lead marked Lost."),
+        FollowUp(lead_id=lead_objs[12].id, followup_type="Meeting", assignee_id=12, title="Ahmedabad showroom kickoff alignment", meet_link="https://meet.google.com/hzylo-ahd-05", duration_minutes=30, scheduled_date=in_4_days, scheduled_time="15:30", priority="Medium", status="Done"),
     ])
 
     db.add_all([
-        CallLog(lead_id=lead_objs[0].id, user_id=1, contact_name="Aarav Deshpande", phone="+919822011223", direction="Outbound", duration_sec=412, status="Completed", notes="Discussed kitchen island layout."),
-        CallLog(lead_id=lead_objs[3].id, user_id=3, contact_name="Divya Nair", phone="+919822011226", direction="Outbound", duration_sec=0, status="No Answer", notes="Scheduled callback."),
+        CallLog(lead_id=lead_objs[0].id, user_id=1, contact_name="Aarav Deshpande", phone="+919822011223", direction="Outbound", duration_sec=412, status="Completed", notes="Discussed kitchen island layout.", called_at=now - timedelta(hours=5)),
+        CallLog(lead_id=lead_objs[3].id, user_id=6, contact_name="Divya Nair", phone="+919822011226", direction="Outbound", duration_sec=0, status="No Answer", notes="Scheduled callback.", called_at=now - timedelta(days=1)),
+        CallLog(lead_id=lead_objs[1].id, user_id=5, contact_name="Meera Gokhale", phone="+919822011224", direction="Outbound", duration_sec=530, status="Completed", notes="Reviewed kitchen tall unit pricing and stone countertop.", called_at=now - timedelta(hours=3)),
+        CallLog(lead_id=lead_objs[7].id, user_id=5, contact_name="Sonal Gupta", phone="+919822011230", direction="Inbound", duration_sec=245, status="Completed", notes="Client confirmed Tuesday 11 AM site visit.", called_at=now - timedelta(days=1, hours=2)),
+        CallLog(lead_id=lead_objs[4].id, user_id=7, contact_name="Nikhil Sawant", phone="+919822011227", direction="Outbound", duration_sec=615, status="Completed", notes="Negotiating 5% package discount on full turnkey scope.", called_at=now - timedelta(days=2)),
+        CallLog(lead_id=lead_objs[14].id, user_id=8, contact_name="Pranav Kapoor", phone="+919822011237", direction="Outbound", duration_sec=380, status="Completed", notes="Collected floor plan PDF; preparing initial budget.", called_at=now - timedelta(hours=8)),
+        CallLog(lead_id=lead_objs[13].id, user_id=9, contact_name="Kavya Krishnan", phone="+919822011236", direction="Outbound", duration_sec=0, status="Missed", notes="Line busy, will retry tomorrow.", called_at=now - timedelta(days=1, hours=5)),
+        CallLog(lead_id=lead_objs[10].id, user_id=12, contact_name="Rohan Verma", phone="+919822011233", direction="Inbound", duration_sec=490, status="Completed", notes="Confirmed booking amount transfer.", called_at=now - timedelta(days=3)),
+    ])
+
+    db.add_all([
+        LeadActivity(lead_id=lead_objs[0].id, user_id=1, user_name="BHUSHAN Dehadray", activity_type="status", content="Status changed from Qualifying to Hot", created_at=now - timedelta(days=2)),
+        LeadActivity(lead_id=lead_objs[0].id, user_id=1, user_name="BHUSHAN Dehadray", activity_type="call", content="Outbound call (Completed, 412s): Discussed kitchen island layout.", created_at=now - timedelta(hours=5)),
+        LeadActivity(lead_id=lead_objs[0].id, user_id=1, user_name="BHUSHAN Dehadray", activity_type="remark", content="Looking for modern contemporary interior + wardrobe execution.", created_at=now - timedelta(hours=4)),
+        LeadActivity(lead_id=lead_objs[1].id, user_id=5, user_name="Amit Verma", activity_type="status", content="Status changed from Meeting Done to Estimate Shared", created_at=now - timedelta(days=1)),
+        LeadActivity(lead_id=lead_objs[1].id, user_id=12, user_name="Ananya Iyer", activity_type="note", content="Shared modular kitchen BOQ v1 with client over email.", created_at=now - timedelta(hours=10)),
+        LeadActivity(lead_id=lead_objs[4].id, user_id=7, user_name="Vikram Deshmukh", activity_type="remark", content="Finalizing marble flooring and ceiling allowance.", created_at=now - timedelta(days=2)),
+        LeadActivity(lead_id=lead_objs[6].id, user_id=1, user_name="BHUSHAN Dehadray", activity_type="promotion", content="Promoted lead to Project: Kothrud Penthouse", created_at=now - timedelta(days=18)),
+        LeadActivity(lead_id=lead_objs[10].id, user_id=12, user_name="Ananya Iyer", activity_type="promotion", content="Confirmed conversion and handover to design team.", created_at=now - timedelta(days=3)),
+        LeadActivity(lead_id=lead_objs[14].id, user_id=8, user_name="Neha Patil", activity_type="welcome", content="Sent welcome brochure to Pranav Kapoor", created_at=now - timedelta(days=4)),
     ])
 
     t1 = Task(
@@ -320,7 +583,30 @@ def seed_db(db: Session) -> None:
         project_or_lead_type="Project", project_or_lead_id=proj_objs[3].id, project_or_lead_name=proj_objs[3].project_name,
         created_by_id=1,
     )
-    db.add_all([t1, t2, t3, t4])
+    t5 = Task(
+        code="MMI-61", title="Prepare preliminary laminate moodboard for Baner Skyline Villa",
+        assignee_id=5, reviewer_id=12, status="In-Progress", review_status="Pending", priority="High", rank=15,
+        due_date=(now + timedelta(days=2)).strftime("%Y-%m-%d"), due_time="4:00 pm",
+        project_or_lead_type="Lead", project_or_lead_id=lead_objs[1].id, project_or_lead_name=f"{lead_objs[1].client_name} ({lead_objs[1].project_name})",
+        description="Curate warm walnut + champagne fluted glass options before client call.",
+        created_by_id=12,
+    )
+    t6 = Task(
+        code="MMI-60", title="Verify site laser dimensions for Wakad Emerald 3BHK",
+        assignee_id=5, reviewer_id=1, status="Created", review_status="None", priority="Medium", rank=20,
+        due_date=(now + timedelta(days=3)).strftime("%Y-%m-%d"), due_time="11:30 am",
+        project_or_lead_type="Lead", project_or_lead_id=lead_objs[7].id, project_or_lead_name=f"{lead_objs[7].client_name} ({lead_objs[7].project_name})",
+        description="Capture kitchen utility shaft and beam drops.",
+        created_by_id=5,
+    )
+    t7 = Task(
+        code="MMI-59", title="Share Italian marble slab options with Bandra Seaface Duplex",
+        assignee_id=7, reviewer_id=12, status="Created", review_status="Pending", priority="High", rank=18,
+        due_date=(now + timedelta(days=1)).strftime("%Y-%m-%d"), due_time="5:00 pm",
+        project_or_lead_type="Lead", project_or_lead_id=lead_objs[4].id, project_or_lead_name=f"{lead_objs[4].client_name} ({lead_objs[4].project_name})",
+        created_by_id=12,
+    )
+    db.add_all([t1, t2, t3, t4, t5, t6, t7])
     db.flush()
     db.add(TaskActivity(task_id=t1.id, user_id=2, user_name="Kavita Mehta", action="created", comment="Assigned drawing verification to BHUSHAN Dehadray."))
 
@@ -485,4 +771,286 @@ def seed_db(db: Session) -> None:
     db.add(SubOrg(name="Make My Interiors — Pune Flagship", city="Pune", manager_name="BHUSHAN Dehadray", users_count=8, projects_count=4))
     db.add(SubOrg(name="Make My Interiors — Mumbai Studio", city="Mumbai", manager_name="Vikram Deshmukh", users_count=4, projects_count=2))
 
+    db.flush()
+    _backfill_quotation_data(db, now)
     db.commit()
+
+
+def _backfill_sales_data(db: Session, now: datetime) -> None:
+    """Idempotently enrich an existing DB with Sales Executive leads, activities, follow-ups, call logs, and lead tasks."""
+    changed = False
+    sales_ids = [5, 6, 7, 8, 9, 12]
+    if db.query(Lead).filter(Lead.assigned_to_id.in_(sales_ids)).count() == 0:
+        existing_phones = {r[0] for r in db.query(Lead.phone).all()}
+        extra_leads = [
+            ("Rohan Verma", "+919822011233", "rohan.v@example.com", "Jubilee Hills Residence", "Converted", "50L-1Cr", "Full Turnkey", "Residential", "Channel Partner", 5200000, "Hyderabad", "Telangana", True, 5, "Advance cheque received and design signed off.", 12, 5, 48),
+            ("Anjali Deshmukh", "+919822011234", "anjali.d@example.com", "Nagpur Civil Lines Villa", "Requirement Gathered", "20-30 L", "Full Turnkey", "Residential", "WhatsApp", 2600000, "Nagpur", "Maharashtra", True, 4, "Floor plan shared on WhatsApp; wants teak accents.", 7, 7, 12),
+            ("Siddhant Mehta", "+919822011235", "siddhant.m@example.com", "SG Highway Showroom", "Converted", "30-50 L", "Planning & Design Only", "Commercial", "Builder Tie-up", 3100000, "Ahmedabad", "Gujarat", True, 5, "Converted after design pitch presentation.", 12, 12, 63),
+            ("Kavya Krishnan", "+919822011236", "kavya.k@example.com", "Whitefield Courtyard 3BHK", "Pending on Client Decision", "20-30 L", "Modular Woodwork", "Residential", "Houzz", 2150000, "Bengaluru", "Karnataka", True, 4, "Comparing Hettich vs Blum hardware quote.", 9, 9, 22),
+            ("Pranav Kapoor", "+919822011237", "pranav.k@example.com", "DLF Phase 4 Duplex", "Hot", "50L-1Cr", "Full Turnkey", "Residential", "Google Ads", 6200000, "Gurugram", "Haryana", True, 5, "Ready to start civil & false ceiling next month.", 8, 8, 6),
+            ("Shruti Kulkarni", "+919822011238", "shruti.k@example.com", "Kalyani Nagar Loft", "Converted", "10-20 L", "Remote Designing", "Residential", "Instagram", 1350000, "Pune", "Maharashtra", True, 4, "Remote design package confirmed.", 6, 6, 74),
+        ]
+        for i, (cn, ph, em, pn, st, bg, sc, pt, src, val, city, state, prosp, rat, rem, so_id, as_id, age_days) in enumerate(extra_leads):
+            if ph in existing_phones:
+                continue
+            created_dt = now - timedelta(days=age_days)
+            db.add(Lead(
+                client_name=cn, phone=ph, email=em, project_name=pn, status=st, budget=bg,
+                scope=sc, project_type=pt, source=src, lead_value=val, city=city, state=state,
+                is_prospect=prosp, rating=rat, latest_remark=rem, description=rem,
+                sales_owner_id=so_id, assigned_to_id=as_id,
+                tentative_start_date=(now + timedelta(days=15 + i * 3)).strftime("%Y-%m-%d"),
+                created_at=created_dt, updated_at=created_dt + timedelta(days=1),
+            ))
+            changed = True
+        db.flush()
+
+    leads = db.query(Lead).order_by(Lead.id.asc()).all()
+    if leads and db.query(LeadActivity).count() == 0:
+        users_map = {u.id: u.name for u in db.query(User).all()}
+        for idx, l in enumerate(leads[:10]):
+            uid = l.assigned_to_id or 1
+            uname = users_map.get(uid, "BHUSHAN Dehadray")
+            db.add(LeadActivity(
+                lead_id=l.id, user_id=uid, user_name=uname,
+                activity_type="promotion" if l.status == "Converted" else "remark",
+                content=l.latest_remark or f"Lead status: {l.status}",
+                created_at=now - timedelta(days=max(0, 10 - idx)),
+            ))
+        changed = True
+
+    if leads and db.query(Task).filter(Task.project_or_lead_type == "Lead").count() == 0:
+        existing_codes = {r[0] for r in db.query(Task.code).all()}
+        for idx, (uid, title) in enumerate([
+            (5, f"Prepare preliminary laminate moodboard for {leads[0].project_name or leads[0].client_name}"),
+            (6, f"Verify site laser dimensions for {leads[min(1, len(leads)-1)].project_name or leads[min(1, len(leads)-1)].client_name}"),
+        ]):
+            target_lead = leads[min(idx, len(leads) - 1)]
+            code_num = 90 + idx
+            while f"MMI-{code_num}" in existing_codes:
+                code_num += 1
+            code = f"MMI-{code_num}"
+            existing_codes.add(code)
+            db.add(Task(
+                code=code, title=title, assignee_id=uid, reviewer_id=12, status="Created",
+                review_status="Pending", priority="High", rank=15 + idx,
+                due_date=(now + timedelta(days=2 + idx)).strftime("%Y-%m-%d"), due_time="4:00 pm",
+                project_or_lead_type="Lead", project_or_lead_id=target_lead.id,
+                project_or_lead_name=f"{target_lead.client_name} ({target_lead.project_name or 'Lead'})",
+                created_by_id=1,
+            ))
+        changed = True
+
+    if leads and db.query(FollowUp).count() < 6:
+        today = now.strftime("%Y-%m-%d")
+        tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+        yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        db.add_all([
+            FollowUp(lead_id=leads[0].id, followup_type="Meeting", assignee_id=5, title="Review modular kitchen BOQ revisions", scheduled_date=today, scheduled_time="15:00", priority="High", status="Pending"),
+            FollowUp(lead_id=leads[min(1, len(leads)-1)].id, followup_type="Callback", assignee_id=5, title="Confirm site measurement access pass", scheduled_date=yesterday, scheduled_time="11:00", priority="High", status="Done"),
+            FollowUp(lead_id=leads[min(2, len(leads)-1)].id, followup_type="Meeting", assignee_id=7, title="Material & finish selection walkthrough", scheduled_date=tomorrow, scheduled_time="12:00", priority="Medium", status="Pending"),
+            FollowUp(lead_id=leads[min(3, len(leads)-1)].id, followup_type="Callback", assignee_id=12, title="Follow up on client approval", scheduled_date=tomorrow, scheduled_time="16:30", priority="Medium", status="Rescheduled"),
+        ])
+        changed = True
+
+    if leads and db.query(CallLog).count() < 4:
+        db.add_all([
+            CallLog(lead_id=leads[0].id, user_id=5, contact_name=leads[0].client_name, phone=leads[0].phone, direction="Outbound", duration_sec=360, status="Completed", notes="Discussed kitchen layout & timelines.", called_at=now - timedelta(hours=3)),
+            CallLog(lead_id=leads[min(1, len(leads)-1)].id, user_id=7, contact_name=leads[min(1, len(leads)-1)].client_name, phone=leads[min(1, len(leads)-1)].phone, direction="Inbound", duration_sec=240, status="Completed", notes="Confirmed next meeting.", called_at=now - timedelta(days=1)),
+        ])
+        changed = True
+
+    if changed:
+        db.commit()
+
+
+def _backfill_quotation_data(db: Session, now: datetime) -> None:
+    """Idempotently seed BOQ MasterData, Quotation status options, Estimate sample quote, and custom item request."""
+    changed = False
+
+    if db.query(BoqMasterItem).count() == 0:
+        db.add_all([
+            BoqMasterItem(
+                item_name=row["item_name"],
+                item_type=row.get("item_type") or "",
+                specification=row.get("specification") or "",
+                default_qty=row.get("default_qty"),
+                pricing_type=row.get("pricing_type") or "Rate",
+                rate=float(row.get("rate") or 0.0),
+                fixed_amount=float(row.get("fixed_amount") or 0.0),
+                is_active=True,
+                created_by_id=1,
+            )
+            for row in MASTER_DATA_BOQ
+        ])
+        changed = True
+
+    if db.query(ConfigOption).filter_by(config_type="QUOTATION_STATUS").count() == 0:
+        q_statuses = [
+            ("Created", "#E6E6E6", False, False),
+            ("In Review", "#FFE5A0", False, False),
+            ("Internally Approved", "#D4EDBC", False, False),
+            ("Under Negotiation", "#BFE1F6", False, False),
+            ("Accepted By Client", "#ADFFDA", True, False),
+            ("Rejected By Client", "#FFCFC9", False, True),
+            ("Contract Created", "#ADFFDA", True, True),
+            ("Discarded", "#E6E6E6", False, True),
+        ]
+        for idx, (name, color, ro, term) in enumerate(q_statuses):
+            db.add(ConfigOption(
+                id=f"QS_{idx:02d}",
+                config_type="QUOTATION_STATUS",
+                name=name,
+                color_code=color,
+                sort_order=idx,
+                readonly=ro,
+                terminate_state=term,
+            ))
+        changed = True
+
+    # Backfill existing seeded quotations (keep q1/q2 math untouched)
+    for q in db.query(Quotation).all():
+        if q.stage_changed_at is None:
+            q.stage_changed_at = q.created_at or now
+            changed = True
+        if q.reference_number == "MAK1-20261206-101500" and not q.is_starred:
+            q.version = 2
+            q.is_starred = True
+            changed = True
+        if q.reference_number == "MAK1-20261124-093000" and q.contract_project_id is None and q.source_type == "Projects" and q.source_id:
+            q.contract_project_id = q.source_id
+            changed = True
+
+    if db.query(Quotation).filter(Quotation.pricing_mode == "estimate").count() == 0:
+        meera_lead = db.query(Lead).filter(Lead.client_name.ilike("%Meera Gokhale%")).first() or db.query(Lead).first()
+        est_items = [
+            {
+                "room": "LIVING AREA",
+                "item": "TV UNIT",
+                "item_type": "LAMINATE FINISHED",
+                "specification": "Plywood and laminate finished TV unit with 3 drawers and fluted back panel",
+                "pricing_type": "Rate",
+                "width": 8.0,
+                "height": 7.0,
+                "qty": 56.0,
+                "unit": "Sq.Ft",
+                "rate": 1100.0,
+                "fixed_amount": 0.0,
+                "amount": 61600.0,
+            },
+            {
+                "room": "KITCHEN",
+                "item": "MODULAR KITCHEN",
+                "item_type": "TANDEM KITCHEN",
+                "specification": "18mm BWP plywood carcass, Onyx tandem channels, 1mm laminate",
+                "pricing_type": "Rate",
+                "width": 12.0,
+                "height": 8.0,
+                "qty": 96.0,
+                "unit": "Sq.Ft",
+                "rate": 1750.0,
+                "fixed_amount": 0.0,
+                "amount": 168000.0,
+            },
+            {
+                "room": "KITCHEN",
+                "item": "DEEP CLEANING",
+                "item_type": "FULL FLAT",
+                "specification": "Post-execution full flat deep cleaning",
+                "pricing_type": "Fixed",
+                "width": 0.0,
+                "height": 0.0,
+                "qty": 1.0,
+                "unit": "Fixed",
+                "rate": 0.0,
+                "fixed_amount": 12000.0,
+                "amount": 12000.0,
+            },
+            {
+                "room": "ENTRANCE",
+                "item": "NAME PLATE",
+                "item_type": "NAME PLATE",
+                "specification": "At Actual",
+                "pricing_type": "At Actual",
+                "width": 0.0,
+                "height": 0.0,
+                "qty": 0.0,
+                "unit": "At Actual",
+                "rate": 0.0,
+                "fixed_amount": 0.0,
+                "amount": 0.0,
+            },
+        ]
+        subtotal = 241600.0
+        design_fee = round(subtotal * 0.05, 2)
+        other_charges = round(subtotal * 0.09, 2)
+        total_amt = round(subtotal + design_fee + other_charges, 2)
+        slabs = [
+            {**s, "amount": round(total_amt * float(s["pct"]) / 100.0, 2)}
+            for s in DEFAULT_PAYMENT_SLABS
+        ]
+        client_details = {
+            "name": meera_lead.client_name if meera_lead else "Meera Gokhale",
+            "address": f"{meera_lead.city}, {meera_lead.state}" if meera_lead else "Baner, Pune",
+            "phone": meera_lead.phone if meera_lead else "+919822011224",
+            "propertyType": meera_lead.project_type if meera_lead else "Residential",
+            "estimateDate": now.strftime("%Y-%m-%d"),
+            "estimateBy": "Amit Verma",
+        }
+        est_q = Quotation(
+            reference_number="MAK1-20261208-140000",
+            name=f"{meera_lead.project_name if meera_lead and meera_lead.project_name else 'Baner Skyline Villa'} — Detailed Estimate v1",
+            quotation_type="Modular",
+            source_type="Leads" if meera_lead else "Projects",
+            source_id=meera_lead.id if meera_lead else None,
+            source_name=meera_lead.client_name if meera_lead else "Meera Gokhale",
+            status="In Review",
+            author_id=5,
+            reviewer_id=12,
+            version=1,
+            is_starred=False,
+            pricing_mode="estimate",
+            prices_locked=False,
+            items_json=json.dumps(est_items),
+            subtotal=subtotal,
+            designing_fee_pct=5.0,
+            designing_fee_amount=design_fee,
+            other_charges_pct=9.0,
+            other_charges_amount=other_charges,
+            discount_pct=0.0,
+            discount_amount=0.0,
+            tax_pct=0.0,
+            tax_amount=0.0,
+            total_amount=total_amt,
+            client_details_json=json.dumps(client_details),
+            material_specs_json=json.dumps(DEFAULT_MATERIAL_SPECS),
+            payment_slabs_json=json.dumps(slabs),
+            terms_text=DEFAULT_TERMS_TEXT,
+            stage_changed_at=now - timedelta(days=2),
+            valid_until=(now + timedelta(days=30)).strftime("%Y-%m-%d"),
+            notes="Standard Estimate sheet with 5% designing fee & 9% other charges.",
+        )
+        db.add(est_q)
+        db.flush()
+        changed = True
+
+    if db.query(BoqMasterRequest).count() == 0:
+        sample_q = db.query(Quotation).filter(Quotation.pricing_mode == "estimate").first()
+        db.add(BoqMasterRequest(
+            quotation_id=sample_q.id if sample_q else None,
+            item_name="CURVED FLUTED GLASS PARTITION",
+            item_type="MS FRAME WITH FLUTED GLASS",
+            specification="Powder-coated MS slim profile frame with 8mm fluted toughened glass",
+            default_qty=None,
+            pricing_type="Rate",
+            rate=1650.0,
+            fixed_amount=0.0,
+            reason="Requested for foyer privacy screen in Baner Skyline Villa",
+            requested_by_id=5,
+            requested_by_name="Amit Verma",
+            status="Pending",
+        ))
+        changed = True
+
+    if changed:
+        db.commit()

@@ -44,6 +44,7 @@ class Role(Base):
     id = Column(Integer, primary_key=True)
     name = Column(String(80), unique=True, nullable=False)
     description = Column(String(255), default="")
+    is_global = Column(Boolean, default=False)
     permissions_json = Column(Text, default='["all"]')
 
 
@@ -130,6 +131,18 @@ class Lead(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class LeadActivity(Base):
+    __tablename__ = "lead_activities"
+
+    id = Column(Integer, primary_key=True)
+    lead_id = Column(Integer, ForeignKey("leads.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    user_name = Column(String(160), default="")
+    activity_type = Column(String(40), default="remark")  # remark | status | note | followup | call | promotion | welcome
+    content = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
+
+
 class Project(Base):
     __tablename__ = "projects"
 
@@ -184,6 +197,9 @@ class FollowUp(Base):
     reminder_minutes = Column(Integer, default=15)
     notes = Column(Text, default="")
     attachments_json = Column(Text, default="[]")
+    reschedule_history_json = Column(Text, default="[]")
+    comments_json = Column(Text, default="[]")
+    completion_note = Column(Text, default="")
     created_at = Column(DateTime, default=utcnow)
 
 
@@ -255,15 +271,76 @@ class Quotation(Base):
     status = Column(String(60), default="Created")
     author_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     reviewer_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    version = Column(Integer, default=1)
+    parent_quotation_id = Column(Integer, nullable=True)
+    is_starred = Column(Boolean, default=False)
+    pricing_mode = Column(String(20), default="legacy")
+    prices_locked = Column(Boolean, default=True)
+    prices_locked_at = Column(String(40), default="")
+    prices_locked_by_id = Column(Integer, nullable=True)
+    prices_locked_by_name = Column(String(160), default="")
+    room_order_json = Column(Text, default="[]")
     items_json = Column(Text, default="[]")
     subtotal = Column(Float, default=0.0)
+    designing_fee_pct = Column(Float, default=0.0)
+    designing_fee_amount = Column(Float, default=0.0)
+    other_charges_pct = Column(Float, default=0.0)
+    other_charges_amount = Column(Float, default=0.0)
+    discount_pct = Column(Float, default=0.0)
     discount_amount = Column(Float, default=0.0)
+    tax_pct = Column(Float, default=18.0)
     tax_amount = Column(Float, default=0.0)
     total_amount = Column(Float, default=0.0)
+    client_details_json = Column(Text, default="{}")
+    material_specs_json = Column(Text, default="[]")
+    payment_slabs_json = Column(Text, default="[]")
+    terms_text = Column(Text, default="")
+    contract_project_id = Column(Integer, nullable=True)
+    stage_changed_at = Column(DateTime, nullable=True)
     valid_until = Column(String(32), default="")
     notes = Column(Text, default="")
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class BoqMasterItem(Base):
+    __tablename__ = "boq_master_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    item_name = Column(String(120), nullable=False, index=True)
+    item_type = Column(String(200), default="")
+    specification = Column(Text, default="")
+    default_qty = Column(Float, nullable=True)
+    pricing_type = Column(String(32), default="Rate")
+    rate = Column(Float, default=0.0)
+    fixed_amount = Column(Float, default=0.0)
+    is_active = Column(Boolean, default=True)
+    created_by_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class BoqMasterRequest(Base):
+    __tablename__ = "boq_master_requests"
+
+    id = Column(Integer, primary_key=True, index=True)
+    quotation_id = Column(Integer, nullable=True)
+    item_name = Column(String(120), nullable=False)
+    item_type = Column(String(200), default="")
+    specification = Column(Text, default="")
+    default_qty = Column(Float, nullable=True)
+    pricing_type = Column(String(32), default="Rate")
+    rate = Column(Float, default=0.0)
+    fixed_amount = Column(Float, default=0.0)
+    reason = Column(Text, default="")
+    requested_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    requested_by_name = Column(String(160), default="")
+    status = Column(String(32), default="Pending")
+    reviewed_by_id = Column(Integer, nullable=True)
+    reviewed_by_name = Column(String(160), default="")
+    review_note = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
+    reviewed_at = Column(DateTime, nullable=True)
 
 
 class MeasurementSheet(Base):
@@ -575,6 +652,7 @@ class DriveItem(Base):
     file_url = Column(String(500), default="")
     size_bytes = Column(Integer, default=0)
     tags_json = Column(Text, default="[]")
+    lead_id = Column(Integer, ForeignKey("leads.id"), nullable=True)
     uploaded_by_name = Column(String(160), default="BHUSHAN Dehadray")
     uploaded_at = Column(DateTime, default=utcnow)
 

@@ -13,6 +13,7 @@ export interface UserProfile {
   googleCalendarEmail: string;
   deviceNotifications: boolean;
   organizationPlan: "Growth" | "Professional" | "Enterprise";
+  permissions?: string[];
 }
 
 interface Unreads {
@@ -26,6 +27,7 @@ interface AuthCtx {
   user: UserProfile | null;
   loading: boolean;
   unreads: Unreads;
+  can: (permKey: string) => boolean;
   refreshUser: () => Promise<void>;
   refreshUnreads: () => Promise<void>;
   setAuthSession: (token: string) => Promise<void>;
@@ -84,8 +86,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
   };
 
+  const can = (permKey: string): boolean => {
+    const perms = user?.permissions;
+    if (!perms || perms.length === 0) return false;
+    if (perms.includes("all") && permKey !== "sales.leads.phone_masking") return true;
+    if (permKey.endsWith(".*")) {
+      const prefix = permKey.slice(0, -1);
+      return perms.some((p) => p.startsWith(prefix));
+    }
+    return perms.includes(permKey);
+  };
+
   return (
-    <Ctx.Provider value={{ user, loading, unreads, refreshUser, refreshUnreads, setAuthSession, logout }}>
+    <Ctx.Provider value={{ user, loading, unreads, can, refreshUser, refreshUnreads, setAuthSession, logout }}>
       {children}
     </Ctx.Provider>
   );

@@ -5,6 +5,7 @@ import { Layout } from "./components/Layout";
 import { LoginPage, PublicFormPage } from "./pages/LoginAndForms";
 import { DashboardPage } from "./pages/DashboardPage";
 import { AddLeadPage, FollowUpsPage, LeadInsightsPage, LeadsPage } from "./pages/SalesPages";
+import { LeadWorkspacePage } from "./pages/LeadWorkspacePage";
 import { AddProjectPage, MeasurementSheetPage, ProjectInsightsPage, ProjectsPage, TasksPage } from "./pages/ExecutionAndTasksPages";
 import { CommunicationPage, QuotationsPage } from "./pages/QuotationsAndCommPages";
 import { FinanceApprovalsPage, InvoicesPage, LedgerPage, PaymentsPage, PettyFinancePage } from "./pages/FinancePages";
@@ -27,9 +28,9 @@ import {
   ReportsPage,
   SettingsPage,
   SupportPage,
-  UsersPage,
   VirtualTourPage
 } from "./pages/DesignersHrAdminOthersPages";
+import { AddRolePage, UsersPage } from "./pages/UsersAndRolesPages";
 
 function Protected({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
@@ -61,6 +62,7 @@ export default function App() {
             <Route path="organization" element={<OrganizationsPage />} />
 
             <Route path="leadListing" element={<LeadsPage />} />
+            <Route path="leadConfig/:id" element={<LeadWorkspacePage />} />
             <Route path="addLead" element={<AddLeadPage />} />
             <Route path="leadInsights" element={<LeadInsightsPage />} />
             <Route path="followups/list" element={<FollowUpsPage />} />
@@ -76,6 +78,7 @@ export default function App() {
             <Route path="tasks/approvals/list" element={<TasksPage mode="reviews" />} />
 
             <Route path="quotations" element={<QuotationsPage />} />
+            <Route path="quotations/:quoteId" element={<QuotationsPage />} />
             <Route path="communication" element={<CommunicationPage channel="hzylochat" />} />
             <Route path="whatsapp-chat" element={<CommunicationPage channel="whatsapp" />} />
 
@@ -110,6 +113,7 @@ export default function App() {
 
             <Route path="componentConfig" element={<SettingsPage />} />
             <Route path="userActivation" element={<UsersPage />} />
+            <Route path="addRole" element={<AddRolePage />} />
             <Route path="reports" element={<ReportsPage />} />
             <Route path="drive" element={<DrivePage />} />
             <Route path="myProfile" element={<ProfilePage />} />

@@ -14,6 +14,7 @@ from ..db import get_db
 from ..models import (
     Announcement,
     AttendanceRecord,
+    CallLog,
     ChatMessage,
     ChatThread,
     ConfigOption,
@@ -26,6 +27,8 @@ from ..models import (
     IntegrationConfig,
     InventoryItem,
     Invoice,
+    Lead,
+    LeadActivity,
     LeaveRequest,
     MeasurementSheet,
     Notification,
@@ -41,7 +44,9 @@ from ..models import (
     TaskActivity,
     User,
     WebhookLog,
+    utcnow,
 )
+from ..permissions import get_user_permissions, has_perm, mask_phone, require_perm
 from ..services import build_ics_event, dispatch_webhooks, save_upload, send_email
 
 router = APIRouter(prefix="/coreapi", tags=["coreapi"])
@@ -301,42 +306,198 @@ def get_voice_integration(user: User = Depends(get_current_user), db: Session = 
     return {"enabled": bool(cfg and cfg.enabled), "provider": "Exotel"}
 
 
+def _followup_dict(f: FollowUp, users_map: dict[int, str], leads_map: dict[int, Lead], mask: bool) -> dict[str, Any]:
+    lead = leads_map.get(f.lead_id or 0)
+    reschedule_history = json.loads(f.reschedule_history_json or "[]")
+    return {
+        "id": f.id,
+        "leadId": f.lead_id,
+        "leadName": lead.client_name if lead else "",
+        "leadPhone": (mask_phone(lead.phone) if mask else lead.phone) if lead else "",
+        "leadStatus": lead.status if lead else "",
+        "leadProjectName": lead.project_name if lead else "",
+        "projectId": f.project_id,
+        "type": f.followup_type,
+        "assigneeId": f.assignee_id,
+        "assigneeName": users_map.get(f.assignee_id or 0, ""),
+        "title": f.title,
+        "meetLink": f.meet_link,
+        "durationMinutes": f.duration_minutes,
+        "scheduledDate": f.scheduled_date,
+        "scheduledTime": f.scheduled_time,
+        "priority": f.priority,
+        "status": f.status,
+        "reminderMinutes": f.reminder_minutes,
+        "notes": f.notes,
+        "rescheduleHistory": reschedule_history,
+        "rescheduleCount": len(reschedule_history),
+        "comments": json.loads(f.comments_json or "[]"),
+        "attachments": json.loads(f.attachments_json or "[]"),
+        "completionNote": f.completion_note or "",
+    }
+
+
+def _single_followup_dict(db: Session, f: FollowUp, user: User) -> dict[str, Any]:
+    mask = has_perm(get_user_permissions(db, user), "sales.leads.phone_masking")
+    users_map = {}
+    if f.assignee_id:
+        u = db.get(User, f.assignee_id)
+        if u:
+            users_map[u.id] = u.name
+    leads_map = {}
+    if f.lead_id:
+        l = db.get(Lead, f.lead_id)
+        if l:
+            leads_map[l.id] = l
+    return _followup_dict(f, users_map, leads_map, mask)
+
+
 @router.get("/follow-ups")
 def list_follow_ups(
+    from_: Optional[str] = Query(None, alias="from"),
+    to: Optional[str] = None,
+    assignee: Optional[int] = None,
+    lead_id: Optional[int] = None,
+    status: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    perms = get_user_permissions(db, user)
+    mask = has_perm(perms, "sales.leads.phone_masking")
+    q = db.query(FollowUp)
+    if assignee is not None:
+        q = q.filter(FollowUp.assignee_id == assignee)
+    if lead_id is not None:
+        q = q.filter(FollowUp.lead_id == lead_id)
+    if status:
+        q = q.filter(FollowUp.status == status)
+    if from_:
+        q = q.filter(FollowUp.scheduled_date >= from_[:10])
+    if to:
+        q = q.filter(FollowUp.scheduled_date <= to[:10])
+    users_map = {u.id: u.name for u in db.query(User).all()}
+    leads_map = {l.id: l for l in db.query(Lead).all()}
+    return [
+        _followup_dict(f, users_map, leads_map, mask)
+        for f in q.order_by(FollowUp.scheduled_date.asc(), FollowUp.scheduled_time.asc()).all()
+    ]
+
+
+@router.get("/follow-ups/summary")
+def follow_ups_summary(
     from_: Optional[str] = Query(None, alias="from"),
     to: Optional[str] = None,
     assignee: Optional[int] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    q = db.query(FollowUp)
-    if assignee:
-        q = q.filter(FollowUp.assignee_id == assignee)
-    if from_:
-        q = q.filter(FollowUp.scheduled_date >= from_[:10])
-    if to:
-        q = q.filter(FollowUp.scheduled_date <= to[:10])
-    users_map = {u.id: u.name for u in db.query(User).all()}
-    return [
-        {
-            "id": f.id,
-            "leadId": f.lead_id,
-            "projectId": f.project_id,
-            "type": f.followup_type,
-            "assigneeId": f.assignee_id,
-            "assigneeName": users_map.get(f.assignee_id or 0, ""),
-            "title": f.title,
-            "meetLink": f.meet_link,
-            "durationMinutes": f.duration_minutes,
-            "scheduledDate": f.scheduled_date,
-            "scheduledTime": f.scheduled_time,
-            "priority": f.priority,
-            "status": f.status,
-            "reminderMinutes": f.reminder_minutes,
-            "notes": f.notes,
-        }
-        for f in q.order_by(FollowUp.scheduled_date.asc(), FollowUp.scheduled_time.asc()).all()
+    perms = get_user_permissions(db, user)
+    mask = has_perm(perms, "sales.leads.phone_masking")
+    today = _now_str()[0]
+    dfrom = from_[:10] if from_ else None
+    dto = to[:10] if to else None
+
+    fq = db.query(FollowUp)
+    if assignee is not None:
+        fq = fq.filter(FollowUp.assignee_id == assignee)
+    if dfrom:
+        fq = fq.filter(FollowUp.scheduled_date >= dfrom)
+    if dto:
+        fq = fq.filter(FollowUp.scheduled_date <= dto)
+    fups = fq.order_by(FollowUp.scheduled_date.asc(), FollowUp.scheduled_time.asc()).all()
+
+    cq = db.query(CallLog)
+    if assignee is not None:
+        cq = cq.filter(CallLog.user_id == assignee)
+    calls = cq.all()
+    if dfrom or dto:
+        calls = [
+            c for c in calls
+            if c.called_at
+            and (not dfrom or c.called_at.strftime("%Y-%m-%d") >= dfrom)
+            and (not dto or c.called_at.strftime("%Y-%m-%d") <= dto)
+        ]
+
+    users = db.query(User).filter_by(is_active=True).all()
+    users_map = {u.id: u.name for u in users}
+    leads_map = {l.id: l for l in db.query(Lead).all()}
+
+    target_uid = assignee or user.id
+    day_items = [
+        f for f in db.query(FollowUp).filter(FollowUp.assignee_id == target_uid, FollowUp.scheduled_date == today).order_by(FollowUp.scheduled_time.asc()).all()
     ]
+    my_day_plan = {
+        "date": today,
+        "userId": target_uid,
+        "total": len(day_items),
+        "pending": sum(1 for f in day_items if f.status == "Pending"),
+        "done": sum(1 for f in day_items if f.status == "Done"),
+        "missed": sum(1 for f in day_items if f.status == "Missed"),
+        "callbacks": sum(1 for f in day_items if f.followup_type == "Callback"),
+        "meetings": sum(1 for f in day_items if f.followup_type == "Meeting"),
+        "items": [_followup_dict(f, users_map, leads_map, mask) for f in day_items],
+    }
+
+    meetings = [f for f in fups if f.followup_type == "Meeting"]
+    meeting_summary = {
+        "total": len(meetings),
+        "pending": sum(1 for f in meetings if f.status == "Pending"),
+        "done": sum(1 for f in meetings if f.status == "Done"),
+        "missed": sum(1 for f in meetings if f.status == "Missed"),
+        "rescheduled": sum(1 for f in meetings if f.status == "Rescheduled"),
+        "cancelled": sum(1 for f in meetings if f.status == "Cancelled"),
+    }
+
+    callbacks = [f for f in fups if f.followup_type == "Callback"]
+    call_summary = {
+        "totalCallbacks": len(callbacks),
+        "pending": sum(1 for f in callbacks if f.status == "Pending"),
+        "done": sum(1 for f in callbacks if f.status == "Done"),
+        "missed": sum(1 for f in callbacks if f.status == "Missed"),
+        "rescheduled": sum(1 for f in callbacks if f.status == "Rescheduled"),
+        "cancelled": sum(1 for f in callbacks if f.status == "Cancelled"),
+        "callLogsTotal": len(calls),
+        "completedCalls": sum(1 for c in calls if c.status == "Completed"),
+        "missedCalls": sum(1 for c in calls if c.status in {"Missed", "No Answer"}),
+        "totalDurationSec": sum(int(c.duration_sec or 0) for c in calls),
+    }
+
+    is_admin = user.role_name == "Admin" or "all" in perms
+    leaderboard = []
+    if is_admin:
+        all_leads = list(leads_map.values())
+        all_fups_for_lb = fups if assignee is None else db.query(FollowUp).all()
+        all_calls_for_lb = calls if assignee is None else db.query(CallLog).all()
+        for u in users:
+            u_fups = [f for f in all_fups_for_lb if f.assignee_id == u.id]
+            u_calls = [c for c in all_calls_for_lb if c.user_id == u.id]
+            u_conv = sum(1 for l in all_leads if l.status == "Converted" and (l.assigned_to_id == u.id or l.sales_owner_id == u.id))
+            if not u_fups and not u_calls and not u_conv and "Sales" not in u.role_name and u.id not in {1, 3}:
+                continue
+            f_done = sum(1 for f in u_fups if f.status == "Done")
+            m_done = sum(1 for f in u_fups if f.followup_type == "Meeting" and f.status == "Done")
+            c_done = sum(1 for f in u_fups if f.followup_type == "Callback" and f.status == "Done")
+            score = f_done * 10 + len(u_calls) * 5 + u_conv * 25
+            leaderboard.append({
+                "userId": u.id,
+                "userName": u.name,
+                "roleName": u.role_name,
+                "followUpsTotal": len(u_fups),
+                "followUpsDone": f_done,
+                "meetingsDone": m_done,
+                "callbacksDone": c_done,
+                "callsLogged": len(u_calls),
+                "leadsConverted": u_conv,
+                "score": score,
+            })
+        leaderboard.sort(key=lambda r: (-r["score"], -r["followUpsDone"], -r["leadsConverted"]))
+
+    return {
+        "myDayPlan": my_day_plan,
+        "meetingSummary": meeting_summary,
+        "callSummary": call_summary,
+        "leaderboard": leaderboard,
+    }
 
 
 class FollowUpCreate(BaseModel):
@@ -350,12 +511,14 @@ class FollowUpCreate(BaseModel):
     scheduled_date: str
     scheduled_time: str = "11:00"
     priority: str = "Medium"
-    reminder_minutes: int = 15
+    reminder_minutes: Optional[int] = None
     notes: str = ""
 
 
 @router.post("/follow-ups")
 def create_follow_up(body: FollowUpCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    default_reminder = 60 if body.followup_type == "Meeting" else 10
+    reminder_minutes = body.reminder_minutes if body.reminder_minutes is not None else default_reminder
     row = FollowUp(
         lead_id=body.lead_id,
         project_id=body.project_id,
@@ -367,20 +530,35 @@ def create_follow_up(body: FollowUpCreate, user: User = Depends(get_current_user
         scheduled_date=body.scheduled_date[:10],
         scheduled_time=body.scheduled_time,
         priority=body.priority,
-        reminder_minutes=body.reminder_minutes,
+        reminder_minutes=reminder_minutes,
         notes=body.notes,
     )
     db.add(row)
+    if row.lead_id:
+        db.add(LeadActivity(
+            lead_id=row.lead_id,
+            user_id=user.id,
+            user_name=user.name,
+            activity_type="followup",
+            content=f"Scheduled {row.followup_type}: {row.title} ({row.scheduled_date} {row.scheduled_time})",
+        ))
     db.commit()
     db.refresh(row)
-    return {"id": row.id, "title": row.title}
+    return _single_followup_dict(db, row, user)
 
 
 class FollowUpPatch(BaseModel):
+    followup_type: Optional[str] = None
+    assignee_id: Optional[int] = None
+    title: Optional[str] = None
+    meet_link: Optional[str] = None
+    duration_minutes: Optional[int] = None
     status: Optional[str] = None
     priority: Optional[str] = None
     scheduled_date: Optional[str] = None
     scheduled_time: Optional[str] = None
+    reminder_minutes: Optional[int] = None
+    notes: Optional[str] = None
 
 
 @router.patch("/follow-ups/{fid}")
@@ -388,8 +566,31 @@ def update_follow_up(fid: int, body: FollowUpPatch, user: User = Depends(get_cur
     row = db.get(FollowUp, fid)
     if not row:
         raise HTTPException(status_code=404, detail="Follow-up not found")
-    for k, v in body.model_dump(exclude_none=True).items():
+    data = body.model_dump(exclude_none=True)
+    if "scheduled_date" in data:
+        data["scheduled_date"] = data["scheduled_date"][:10]
+    old_status = row.status
+    for k, v in data.items():
         setattr(row, k, v)
+    if row.lead_id and data:
+        msg = (
+            f"{row.followup_type} '{row.title}' marked {row.status}"
+            if "status" in data and row.status != old_status
+            else f"Updated {row.followup_type}: {row.title} ({row.scheduled_date} {row.scheduled_time})"
+        )
+        db.add(LeadActivity(lead_id=row.lead_id, user_id=user.id, user_name=user.name, activity_type="followup", content=msg))
+    db.commit()
+    return {"ok": True, "id": row.id, "status": row.status}
+
+
+@router.delete("/follow-ups/{fid}")
+def delete_follow_up(fid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = db.get(FollowUp, fid)
+    if not row:
+        raise HTTPException(status_code=404, detail="Follow-up not found")
+    if row.lead_id:
+        db.add(LeadActivity(lead_id=row.lead_id, user_id=user.id, user_name=user.name, activity_type="followup", content=f"Deleted {row.followup_type}: {row.title}"))
+    db.delete(row)
     db.commit()
     return {"ok": True}
 
@@ -401,6 +602,150 @@ def download_followup_ics(fid: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Not found")
     ics = build_ics_event(row.title, f"{row.followup_type}: {row.notes} {row.meet_link}", row.scheduled_date, row.scheduled_time, row.duration_minutes)
     return Response(content=ics, media_type="text/calendar", headers={"Content-Disposition": f'attachment; filename="followup-{fid}.ics"'})
+
+
+class FollowUpReschedule(BaseModel):
+    scheduled_date: str
+    scheduled_time: str
+    reason: str
+    note: str = ""
+
+
+@router.post("/follow-ups/{fid}/reschedule")
+def reschedule_follow_up(fid: int, body: FollowUpReschedule, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = db.get(FollowUp, fid)
+    if not row:
+        raise HTTPException(status_code=404, detail="Follow-up not found")
+    old_date, old_time = row.scheduled_date, row.scheduled_time
+    new_date, new_time = body.scheduled_date[:10], body.scheduled_time
+    history = json.loads(row.reschedule_history_json or "[]")
+    history.append({
+        "id": uuid.uuid4().hex[:12],
+        "fromDate": old_date,
+        "fromTime": old_time,
+        "toDate": new_date,
+        "toTime": new_time,
+        "reason": body.reason,
+        "note": body.note,
+        "userId": user.id,
+        "userName": user.name,
+        "createdAt": utcnow().isoformat(),
+    })
+    row.reschedule_history_json = json.dumps(history)
+    row.scheduled_date = new_date
+    row.scheduled_time = new_time
+    row.status = "Pending"
+    if row.lead_id:
+        db.add(LeadActivity(
+            lead_id=row.lead_id,
+            user_id=user.id,
+            user_name=user.name,
+            activity_type="followup",
+            content=f"Rescheduled {row.followup_type} '{row.title}' from {old_date} {old_time} to {new_date} {new_time} ({body.reason})",
+        ))
+    db.add(Notification(
+        category="User",
+        title=f"{row.followup_type} Rescheduled",
+        body=f"{row.title} rescheduled to {new_date} {new_time} ({body.reason})",
+        link=f"/leadConfig/{row.lead_id}?tab=details&subtab=followups" if row.lead_id else f"/followups/list?openFollowUp={row.id}",
+    ))
+    db.commit()
+    db.refresh(row)
+    return _single_followup_dict(db, row, user)
+
+
+class FollowUpComplete(BaseModel):
+    summary_note: str = ""
+    add_to_lead_remark: bool = True
+
+
+@router.post("/follow-ups/{fid}/complete")
+def complete_follow_up(fid: int, body: FollowUpComplete, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = db.get(FollowUp, fid)
+    if not row:
+        raise HTTPException(status_code=404, detail="Follow-up not found")
+    row.status = "Done"
+    row.completion_note = body.summary_note
+    comments = json.loads(row.comments_json or "[]")
+    comments.append({
+        "id": uuid.uuid4().hex[:12],
+        "userId": user.id,
+        "userName": user.name,
+        "text": f"Marked Done: {body.summary_note}" if body.summary_note else "Marked Done",
+        "createdAt": utcnow().isoformat(),
+    })
+    row.comments_json = json.dumps(comments)
+    if body.add_to_lead_remark and row.lead_id:
+        lead = db.get(Lead, row.lead_id)
+        if lead:
+            if body.summary_note:
+                lead.latest_remark = body.summary_note
+            lead.updated_at = utcnow()
+        db.add(LeadActivity(
+            lead_id=row.lead_id,
+            user_id=user.id,
+            user_name=user.name,
+            activity_type="remark",
+            content=body.summary_note or f"Completed {row.followup_type}: {row.title}",
+        ))
+    db.commit()
+    db.refresh(row)
+    return _single_followup_dict(db, row, user)
+
+
+class FollowUpCommentCreate(BaseModel):
+    text: str
+
+
+@router.post("/follow-ups/{fid}/comments")
+def add_followup_comment(fid: int, body: FollowUpCommentCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = db.get(FollowUp, fid)
+    if not row:
+        raise HTTPException(status_code=404, detail="Follow-up not found")
+    comments = json.loads(row.comments_json or "[]")
+    comments.append({
+        "id": uuid.uuid4().hex[:12],
+        "userId": user.id,
+        "userName": user.name,
+        "text": body.text,
+        "createdAt": utcnow().isoformat(),
+    })
+    row.comments_json = json.dumps(comments)
+    db.commit()
+    db.refresh(row)
+    return _single_followup_dict(db, row, user)
+
+
+@router.post("/follow-ups/{fid}/attachments")
+async def add_followup_attachment(
+    fid: int,
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = db.get(FollowUp, fid)
+    if not row:
+        raise HTTPException(status_code=404, detail="Follow-up not found")
+    url, size = await save_upload(file, "followups")
+    fname = file.filename or "attachment"
+    attachments = json.loads(row.attachments_json or "[]")
+    attachments.append({"name": fname, "url": url})
+    row.attachments_json = json.dumps(attachments)
+    if row.lead_id:
+        db.add(DriveItem(
+            scope="My Company",
+            parent_path="/",
+            item_type="file",
+            name=fname,
+            description=f"Follow-up attachment: {row.title}",
+            file_url=url,
+            size_bytes=size,
+            lead_id=row.lead_id,
+            uploaded_by_name=user.name,
+        ))
+    db.commit()
+    db.refresh(row)
+    return _single_followup_dict(db, row, user)
 
 
 @router.get("/account/taskStatus")
@@ -416,6 +761,8 @@ def get_task_statuses(user: User = Depends(get_current_user), db: Session = Depe
 def list_tasks(
     assignedTo: Optional[int] = None,
     reviewerId: Optional[int] = None,
+    projectOrLeadType: Optional[str] = None,
+    projectOrLeadId: Optional[int] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -424,6 +771,10 @@ def list_tasks(
         q = q.filter(Task.assignee_id == assignedTo)
     if reviewerId:
         q = q.filter(Task.reviewer_id == reviewerId)
+    if projectOrLeadType:
+        q = q.filter(Task.project_or_lead_type == projectOrLeadType)
+    if projectOrLeadId is not None:
+        q = q.filter(Task.project_or_lead_id == projectOrLeadId)
     users_map = {u.id: u.name for u in db.query(User).all()}
     return [_task_dict(t, users_map) for t in q.order_by(Task.rank.asc(), Task.id.desc()).all()]
 
@@ -448,9 +799,11 @@ class TaskCreate(BaseModel):
 
 @router.post("/tasks")
 def create_task(body: TaskCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    max_id = (db.query(Task).order_by(Task.id.desc()).first().id if db.query(Task).first() else 0) + 65
+    num = (db.query(Task).order_by(Task.id.desc()).first().id if db.query(Task).first() else 0) + 65
+    while db.query(Task).filter_by(code=f"MMI-{num}").first():
+        num += 1
     task = Task(
-        code=f"MMI-{max_id}",
+        code=f"MMI-{num}",
         title=body.title,
         assignee_id=body.assignee_id or user.id,
         reviewer_id=body.reviewer_id,
@@ -527,7 +880,7 @@ def add_task_comment(tid: int, body: TaskCommentCreate, user: User = Depends(get
 
 
 @router.delete("/tasks/{tid}")
-def delete_task(tid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def delete_task(tid: int, user: User = Depends(require_perm("tasks.delete")), db: Session = Depends(get_db)):
     task = db.get(Task, tid)
     if task:
         db.delete(task)
@@ -1326,11 +1679,20 @@ def list_drive_resources(
     path: str = "/",
     global_: bool = Query(False, alias="global"),
     scope: Optional[str] = None,
+    lead_id: Optional[int] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    target_scope = scope or ("Global Data" if global_ else "My Company")
-    items = db.query(DriveItem).filter_by(scope=target_scope, parent_path=path).order_by(DriveItem.item_type.desc(), DriveItem.id.desc()).all()
+    if lead_id is not None:
+        items = (
+            db.query(DriveItem)
+            .filter((DriveItem.lead_id == lead_id) | (DriveItem.scope == f"Lead:{lead_id}"))
+            .order_by(DriveItem.item_type.desc(), DriveItem.id.desc())
+            .all()
+        )
+    else:
+        target_scope = scope or ("Global Data" if global_ else "My Company")
+        items = db.query(DriveItem).filter_by(scope=target_scope, parent_path=path).order_by(DriveItem.item_type.desc(), DriveItem.id.desc()).all()
     return [
         {
             "id": i.id,
@@ -1342,6 +1704,7 @@ def list_drive_resources(
             "fileUrl": i.file_url,
             "sizeBytes": i.size_bytes,
             "tags": json.loads(i.tags_json or "[]"),
+            "leadId": i.lead_id,
             "uploadedBy": i.uploaded_by_name,
             "uploadedAt": i.uploaded_at.strftime("%Y-%m-%d") if i.uploaded_at else "",
         }
@@ -1365,6 +1728,7 @@ async def upload_drive_file(
     parent_path: str = Form("/"),
     description: str = Form(""),
     tags: str = Form(""),
+    lead_id: Optional[int] = Form(None),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1379,16 +1743,19 @@ async def upload_drive_file(
         file_url=url,
         size_bytes=size,
         tags_json=json.dumps(tag_list),
+        lead_id=lead_id,
         uploaded_by_name=user.name,
     )
     db.add(row)
+    if lead_id is not None:
+        db.add(LeadActivity(lead_id=lead_id, user_id=user.id, user_name=user.name, activity_type="note", content=f"Uploaded document: {row.name}"))
     db.commit()
     db.refresh(row)
-    return {"id": row.id, "fileUrl": url}
+    return {"id": row.id, "fileUrl": url, "leadId": row.lead_id}
 
 
 @router.delete("/resources/{item_id}")
-def delete_drive_item(item_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def delete_drive_item(item_id: int, user: User = Depends(require_perm("drive.delete")), db: Session = Depends(get_db)):
     row = db.get(DriveItem, item_id)
     if row:
         db.delete(row)

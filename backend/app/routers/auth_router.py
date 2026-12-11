@@ -20,6 +20,7 @@ from ..auth import (
 )
 from ..db import get_db
 from ..models import FormConfig, Lead, Notification, Organization, User, Vendor
+from ..permissions import get_user_permissions
 from ..services import dispatch_webhooks
 
 router = APIRouter(tags=["auth"])
@@ -64,7 +65,7 @@ class PublicVendorFormSubmission(BaseModel):
     description: str = ""
 
 
-def _user_payload(user: User, org: Organization) -> dict:
+def _user_payload(user: User, org: Organization, db: Session) -> dict:
     return {
         "id": user.id,
         "name": user.name,
@@ -72,6 +73,7 @@ def _user_payload(user: User, org: Organization) -> dict:
         "phone": user.phone,
         "dob": user.dob,
         "roleName": user.role_name,
+        "permissions": get_user_permissions(db, user),
         "firstTimeLogin": user.first_time_login,
         "is_two_factor_enabled": user.two_factor_enabled,
         "googleCalendarIntegrated": user.google_calendar_integrated,
@@ -111,7 +113,7 @@ def login(body: LoginRequest, db: Session = Depends(get_db)):
 
     user.last_active_at = datetime.now(timezone.utc)
     db.commit()
-    return {"requires_2fa": False, "token": create_access_token(user), "user": _user_payload(user, org)}
+    return {"requires_2fa": False, "token": create_access_token(user), "user": _user_payload(user, org, db)}
 
 
 @router.post("/auth/google")
@@ -132,7 +134,7 @@ def google_login(body: GoogleLoginRequest, db: Session = Depends(get_db)):
     org = db.query(Organization).first()
     user.last_active_at = datetime.now(timezone.utc)
     db.commit()
-    return {"token": create_access_token(user), "user": _user_payload(user, org)}
+    return {"token": create_access_token(user), "user": _user_payload(user, org, db)}
 
 
 @router.post("/auth/2fa/setup")
@@ -155,7 +157,7 @@ def verify_2fa(body: TwoFactorVerifyRequest, db: Session = Depends(get_db)):
     user.last_active_at = datetime.now(timezone.utc)
     db.commit()
     org = db.query(Organization).first()
-    return {"token": create_access_token(user), "user": _user_payload(user, org)}
+    return {"token": create_access_token(user), "user": _user_payload(user, org, db)}
 
 
 @router.post("/auth/2fa/enable")
